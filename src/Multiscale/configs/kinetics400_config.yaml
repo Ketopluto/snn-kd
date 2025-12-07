@@ -1,0 +1,103 @@
+# Kinetics-400 Knowledge Distillation Configuration
+
+# Dataset
+dataset:
+  name: "Kinetics400"
+  root: "./data/Kinetics400"
+  frames_per_clip: 16
+  step_between_clips: 1
+  num_classes: 400
+  train_split: "train"
+  test_split: "val"  # Kinetics uses val split for testing
+
+# Data preprocessing
+preprocessing:
+  resize: 256
+  crop_size: 224
+  mean: [0.45, 0.45, 0.45]
+  std: [0.225, 0.225, 0.225]
+  horizontal_flip_prob: 0.5
+  color_jitter:
+    brightness: 0.4
+    contrast: 0.4
+    saturation: 0.4
+    hue: 0.1
+
+# Model Architecture
+model:
+  # SNN Student
+  student:
+    timesteps: 4
+    surrogate_function: "ATan"
+    alpha: 2.0
+    neuron_type: "LIF"
+    tau: 2.0
+    v_threshold: 1.0
+    v_reset: 0.0
+    detach_reset: true
+    backend: "cupy"
+    
+  # MViT Teacher
+  teacher:
+    arch: "mvit_v1_b"
+    pretrained: "KINETICS400_V1"
+    freeze: true
+    feature_layer: -2
+
+# Knowledge Distillation
+distillation:
+  loss_weights:
+    ce: 0.3
+    samd: 1.0
+    nld: 1.0
+  temperature: 2.0
+  noise_lambda: 0.1
+
+# Training
+training:
+  batch_size: 4  # Smaller batch size for larger dataset
+  num_epochs: 80
+  num_workers: 8
+  pin_memory: true
+  
+  optimizer:
+    type: "AdamW"
+    lr: 0.001
+    weight_decay: 0.0001
+    betas: [0.9, 0.999]
+  
+  scheduler:
+    type: "CosineAnnealingLR"
+    T_max: 80
+    eta_min: 0.00001
+  
+  mixed_precision: true
+  gradient_clip_norm: 1.0
+  gradient_accumulation_steps: 2  # Effective batch size = 8
+  
+  save_freq: 5
+  save_best: true
+  early_stopping:
+    patience: 12
+    min_delta: 0.001
+
+# Evaluation
+evaluation:
+  batch_size: 8
+  top_k: [1, 5]
+  
+# Logging
+logging:
+  log_dir: "./runs"
+  tensorboard: true
+  log_freq: 20
+  
+# Reproducibility
+seed: 42
+
+# Device
+device: "cuda"
+multi_gpu: false  # Set to true for distributed training
+distributed:
+  backend: "nccl"
+  init_method: "env://"

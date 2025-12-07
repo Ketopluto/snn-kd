@@ -1,0 +1,112 @@
+# UCF-101 Knowledge Distillation Configuration - RTX 4090 (24GB VRAM)
+# Optimized for maximum GPU utilization
+
+# Dataset
+dataset:
+  name: "UCF101"
+  root: "../../data/UCF-FULL"  # UPDATE THIS PATH on the 4090 machine
+  annotation_path: "../../data/UCF-FULL"  # UPDATE THIS PATH on the 4090 machine
+  frames_per_clip: 16
+  step_between_clips: 1
+  num_classes: 101
+  train_split: "train"  # Uses train.csv
+  test_split: "test"    # Uses test.csv
+  val_split: "val"      # Uses val.csv
+
+# Data preprocessing
+preprocessing:
+  resize: 256
+  crop_size: 224
+  mean: [0.45, 0.45, 0.45]  # Kinetics mean
+  std: [0.225, 0.225, 0.225]  # Kinetics std
+  horizontal_flip_prob: 0.5
+  color_jitter:
+    brightness: 0.4
+    contrast: 0.4
+    saturation: 0.4
+    hue: 0.1
+
+# Model Architecture
+model:
+  # SNN Student
+  student:
+    timesteps: 4
+    surrogate_function: "ATan"
+    alpha: 2.0  # ATan surrogate gradient parameter
+    neuron_type: "LIF"
+    tau: 2.0  # LIF time constant
+    v_threshold: 1.0
+    v_reset: 0.0
+    detach_reset: true
+    backend: "cupy"  # Use cupy for faster computation
+    
+  # MViT Teacher
+  teacher:
+    arch: "mvit_v1_b"
+    pretrained: "KINETICS400_V1"
+    freeze: true
+    feature_layer: -2  # Extract from final transformer block
+
+# Knowledge Distillation
+distillation:
+  # Loss weights
+  loss_weights:
+    ce: 0.3  # Cross-entropy
+    samd: 1.0  # Saliency-scaled Activation Map Distillation
+    nld: 1.0  # Noise-smoothed Logits Distillation
+  
+  # Temperature scaling
+  temperature: 2.0
+  
+  # NLD noise parameter
+  noise_lambda: 0.1
+
+# Training - OPTIMIZED FOR RTX 4090 (24GB VRAM)
+training:
+  batch_size: 32  # 8x larger than RTX 3050 config
+  num_epochs: 100
+  num_workers: 8  # More workers for faster data loading
+  pin_memory: true
+  
+  # Optimizer
+  optimizer:
+    type: "AdamW"
+    lr: 0.001
+    weight_decay: 0.0001
+    betas: [0.9, 0.999]
+  
+  # Learning rate scheduler
+  scheduler:
+    type: "CosineAnnealingLR"
+    T_max: 100
+    eta_min: 0.00001
+  
+  # Training strategies
+  mixed_precision: true
+  gradient_clip_norm: 1.0
+  gradient_accumulation_steps: 1  # No accumulation needed with large batch size
+  
+  # Checkpointing
+  save_freq: 5  # Save every N epochs
+  save_best: true
+  early_stopping:
+    patience: 15
+    min_delta: 0.001
+
+# Evaluation
+evaluation:
+  batch_size: 64  # Larger eval batch size
+  top_k: [1, 5]
+  
+# Logging
+logging:
+  log_dir: "./runs"
+  tensorboard: true
+  log_freq: 10  # Log every N batches
+  
+# Reproducibility
+seed: 42
+
+# Device
+device: "cuda"  # cuda or cpu
+multi_gpu: false  # Set to true if using multiple GPUs

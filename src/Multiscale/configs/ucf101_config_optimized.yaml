@@ -1,0 +1,87 @@
+auto_configured: true
+dataset:
+  annotation_path: ../../data/UCF-FULL
+  frames_per_clip: 8
+  name: UCF101
+  num_classes: 101
+  root: ../../data/UCF-FULL
+  step_between_clips: 1
+  test_split: test
+  train_split: train
+  val_split: val
+device: cuda
+distillation:
+  loss_weights:
+    ce: 0.3
+    nld: 1.0
+    samd: 1.0
+  noise_lambda: 0.1
+  temperature: 2.0
+evaluation:
+  batch_size: 16
+  top_k:
+  - 1
+  - 5
+logging:
+  log_dir: ./runs
+  log_freq: 10
+  tensorboard: true
+model:
+  student:
+    alpha: 2.0
+    backend: cupy
+    detach_reset: true
+    neuron_type: LIF
+    surrogate_function: ATan
+    tau: 2.0
+    timesteps: 4
+    v_reset: 0.0
+    v_threshold: 1.0
+  teacher:
+    arch: mvit_v1_b
+    feature_layer: -2
+    freeze: true
+    pretrained: KINETICS400_V1
+multi_gpu: false
+preprocessing:
+  color_jitter:
+    brightness: 0.4
+    contrast: 0.4
+    hue: 0.1
+    saturation: 0.4
+  crop_size: 160
+  horizontal_flip_prob: 0.5
+  mean:
+  - 0.45
+  - 0.45
+  - 0.45
+  resize: 192
+  std:
+  - 0.225
+  - 0.225
+  - 0.225
+seed: 42
+training:
+  batch_size: 4
+  early_stopping:
+    min_delta: 0.001
+    patience: 15
+  gradient_accumulation_steps: 2
+  gradient_clip_norm: 1.0
+  mixed_precision: true
+  num_epochs: 100
+  num_workers: 8
+  optimizer:
+    betas:
+    - 0.9
+    - 0.999
+    lr: 0.001
+    type: AdamW
+    weight_decay: 0.0001
+  pin_memory: true
+  save_best: true
+  save_freq: 5
+  scheduler:
+    T_max: 100
+    eta_min: 1.0e-05
+    type: CosineAnnealingLR
