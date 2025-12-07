@@ -1,0 +1,12 @@
+# Ignore everything except Multiscale
+*
+!.gitignore
+!src/
+!src/Multiscale/
+!src/Multiscale/**
+
+# Exclude data files even inside Multiscale
+*.avi
+*.mp4
+*.mkv
+data/
