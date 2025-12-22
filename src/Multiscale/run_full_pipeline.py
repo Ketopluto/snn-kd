@@ -95,20 +95,18 @@ class FullPipeline:
         """
         Auto-configure training parameters based on detected GPU.
         Scales batch size, workers, etc. for optimal performance.
+        RESPECTS user config if batch_size is already set conservatively.
         """
         import torch
         
         self.logger.info("")
         self.logger.info("="*80)
-        self.logger.info("🔧 AUTO-CONFIGURING FOR DETECTED HARDWARE")
+        self.logger.info("🔧 CHECKING HARDWARE CONFIGURATION")
         self.logger.info("="*80)
         
         # Load original config
         with open(self.original_config_path, 'r') as f:
             config = yaml.safe_load(f)
-        
-        # Auto-configure based on GPU
-        self.config = auto_configure_training(config)
         
         # Log GPU info
         if torch.cuda.is_available():
@@ -122,13 +120,29 @@ class FullPipeline:
             self.state['gpu_name'] = "CPU"
             self.state['gpu_memory_gb'] = 0
         
-        # Save optimized config to experiment folder
+        # Check if user config has conservative batch size - RESPECT IT
+        user_batch_size = config['training'].get('batch_size', 32)
+        user_grad_accum = config['training'].get('gradient_accumulation_steps', 1)
+        
+        # If user already has conservative settings (batch_size <= 8), don't override
+        if user_batch_size <= 8:
+            self.logger.info(f"Using USER config (batch_size={user_batch_size} is already conservative)")
+            self.config = config
+        else:
+            # Auto-configure with VERY conservative defaults for distillation
+            self.logger.info("Auto-configuring with conservative settings for distillation...")
+            config['training']['batch_size'] = 4  # Very conservative
+            config['training']['gradient_accumulation_steps'] = 8  # Effective = 32
+            config['training']['num_workers'] = min(4, config['training'].get('num_workers', 4))
+            self.config = config
+        
+        # Save config to experiment folder
         self.config_path = self.output_dir / "optimized_config.yaml"
         with open(self.config_path, 'w') as f:
             yaml.dump(self.config, f, default_flow_style=False)
         self.config_path = str(self.config_path)
         
-        # Store optimized settings in state
+        # Store settings in state
         self.state['optimized_settings'] = {
             'batch_size': self.config['training']['batch_size'],
             'gradient_accumulation_steps': self.config['training']['gradient_accumulation_steps'],
@@ -140,7 +154,7 @@ class FullPipeline:
         self.save_state()
         
         self.logger.info("")
-        self.logger.info("Optimized config saved to experiment folder")
+        self.logger.info("Config saved to experiment folder")
         self.logger.info(f"  Batch Size: {self.config['training']['batch_size']}")
         self.logger.info(f"  Effective Batch: {self.state['optimized_settings']['effective_batch_size']}")
         self.logger.info(f"  Workers: {self.config['training']['num_workers']}")

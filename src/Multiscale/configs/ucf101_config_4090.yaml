@@ -1,6 +1,12 @@
 # UCF-101 Knowledge Distillation Configuration - RTX 4090 (24GB VRAM)
 # Optimized for maximum GPU utilization
 
+# ============================================================
+# CRITICAL: Enable large SEW-ResNet3D architecture (~8M params)
+# This replaces the tiny 370K model that was causing poor results
+# ============================================================
+use_large_model: true
+
 # Dataset
 dataset:
   name: "UCF101"
@@ -28,9 +34,10 @@ preprocessing:
 
 # Model Architecture
 model:
-  # SNN Student
+  # SNN Student - SEW-ResNet3D
   student:
-    timesteps: 4
+    architecture: snn_student_medium  # ~8M params (options: small/medium/large)
+    timesteps: 8  # More temporal steps for better SNN expressiveness
     surrogate_function: "ATan"
     alpha: 2.0  # ATan surrogate gradient parameter
     neuron_type: "LIF"
@@ -38,6 +45,7 @@ model:
     v_threshold: 1.0
     v_reset: 0.0
     detach_reset: true
+    dropout: 0.3  # Regularization for large model
     backend: "cupy"  # Use cupy for faster computation
     
   # MViT Teacher
@@ -47,32 +55,33 @@ model:
     freeze: true
     feature_layer: -2  # Extract from final transformer block
 
-# Knowledge Distillation
+# Knowledge Distillation - TUNED FOR MAXIMUM EFFECTIVENESS
 distillation:
-  # Loss weights
+  # Loss weights - Let distillation dominate over CE
   loss_weights:
-    ce: 0.3  # Cross-entropy
-    samd: 1.0  # Saliency-scaled Activation Map Distillation
-    nld: 1.0  # Noise-smoothed Logits Distillation
+    ce: 0.1    # Cross-entropy (reduced - let KD losses dominate)
+    samd: 5.0  # Saliency-scaled Activation Map Distillation (increased)
+    nld: 5.0   # Noise-smoothed Logits Distillation (increased)
   
-  # Temperature scaling
-  temperature: 2.0
+  # Temperature scaling - Higher for smoother teacher distributions
+  temperature: 4.0
   
-  # NLD noise parameter
-  noise_lambda: 0.1
+  # NLD noise parameter - Slightly reduced for cleaner signal
+  noise_lambda: 0.05
 
 # Training - OPTIMIZED FOR RTX 4090 (24GB VRAM)
+# NOTE: MViT teacher is ~36M params + large activations, need conservative batch size
 training:
-  batch_size: 32  # 8x larger than RTX 3050 config
+  batch_size: 8  # Conservative for distillation (MViT teacher uses ~10GB)
   num_epochs: 100
   num_workers: 8  # More workers for faster data loading
   pin_memory: true
   
-  # Optimizer
+  # Optimizer - Lower LR for larger model
   optimizer:
     type: "AdamW"
-    lr: 0.001
-    weight_decay: 0.0001
+    lr: 0.0003  # Lower LR for ~8M param model (was 0.001)
+    weight_decay: 0.01  # Slightly higher regularization
     betas: [0.9, 0.999]
   
   # Learning rate scheduler
@@ -84,7 +93,7 @@ training:
   # Training strategies
   mixed_precision: true
   gradient_clip_norm: 1.0
-  gradient_accumulation_steps: 1  # No accumulation needed with large batch size
+  gradient_accumulation_steps: 4  # Effective batch size = 8 * 4 = 32
   
   # Checkpointing
   save_freq: 5  # Save every N epochs

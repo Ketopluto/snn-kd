@@ -20,55 +20,53 @@ wheels/
 .installed.cfg
 *.egg
 
-# Jupyter Notebook
-.ipynb_checkpoints
-
-# PyCharm
-.idea/
-
-# VS Code
-.vscode/
-
-# Environment
-.env
-.venv
-env/
+# Virtual environments
 venv/
 ENV/
+env/
 
-# Data - exclude actual datasets but allow code
-/data/UCF101/
-/data/Kinetics400/
-/data/ucfTrainTestlist/
-*.avi
-*.mp4
-*.mkv
-*.mov
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
 
-# Checkpoints
+# Jupyter
+.ipynb_checkpoints/
+
+# Training outputs (large files)
 checkpoints/
+experiments/
+runs/
+outputs/
 *.pth
 *.pt
 *.ckpt
 
+# Data (should be downloaded separately)
+../../data/UCF-FULL/
+../../data/UCF-101/
+../../data/kinetics/
+*.avi
+*.mp4
+*.mkv
+
 # Logs
-runs/
-logs/
 *.log
+logs/
 
-# Outputs
-outputs/
-experiments/
-*.png
-*.jpg
-*.json
-
-# System
+# OS files
 .DS_Store
 Thumbs.db
 
-# Temporary
-*.swp
-*.swo
-*~
+# Temporary files
+*.tmp
+*.temp
 .cache/
+
+# TeX files
+*.tex
+*.md
+*.ps1
+*.bat

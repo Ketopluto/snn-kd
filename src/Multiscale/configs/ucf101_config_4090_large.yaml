@@ -1,0 +1,138 @@
+# UCF-101 Knowledge Distillation Configuration - RTX 4090 LARGE MODEL
+# Optimized for 80%+ accuracy with SEW-ResNet3D SNN
+
+# Dataset
+dataset:
+  name: "UCF101"
+  root: "../../data/UCF-FULL"
+  annotation_path: "../../data/UCF-FULL"
+  frames_per_clip: 16
+  step_between_clips: 1
+  num_classes: 101
+  train_split: "train"
+  test_split: "test"
+  val_split: "val"
+
+# Data preprocessing - Enhanced augmentation
+preprocessing:
+  resize: 256
+  crop_size: 224
+  mean: [0.45, 0.45, 0.45]
+  std: [0.225, 0.225, 0.225]
+  horizontal_flip_prob: 0.5
+  color_jitter:
+    brightness: 0.4
+    contrast: 0.4
+    saturation: 0.4
+    hue: 0.1
+  # Additional augmentations for better generalization
+  random_erasing: 0.25
+  mixup_alpha: 0.2
+  cutmix_alpha: 1.0
+
+# Model Architecture - LARGE SEW-ResNet3D
+model:
+  # SNN Student (NEW LARGE MODEL)
+  student:
+    architecture: "snn_student_medium"  # Options: snn_student_small, snn_student_medium, snn_student_large
+    timesteps: 8  # Increased from 4
+    base_channels: 64  # 64 -> 128 -> 256 -> 512 -> 512
+    layers: [2, 2, 3, 3, 2]  # Blocks per stage
+    surrogate_function: "ATan"
+    alpha: 2.0
+    neuron_type: "LIF"
+    tau: 2.0
+    v_threshold: 1.0
+    v_reset: 0.0
+    detach_reset: true
+    connect_function: "ADD"  # SEW connection type
+    dropout: 0.3
+    backend: "cupy"
+    
+  # MViT Teacher (unchanged)
+  teacher:
+    arch: "mvit_v1_b"
+    pretrained: "KINETICS400_V1"
+    freeze: true
+    feature_layer: -2
+    feature_dim: 768
+
+# Knowledge Distillation - OPTIMIZED WEIGHTS
+distillation:
+  # Rebalanced loss weights (KD signal stronger)
+  loss_weights:
+    ce: 0.1      # Reduced from 0.3
+    samd: 5.0    # Increased from 1.0
+    nld: 5.0     # Increased from 1.0
+  
+  # Higher temperature for softer distributions
+  temperature: 4.0  # Increased from 2.0
+  
+  # NLD noise parameter
+  noise_lambda: 0.1
+  
+  # Multi-layer distillation
+  multi_layer_kd: true
+  kd_layers: ["stage3", "stage4", "stage5"]
+
+# Training - OPTIMIZED FOR LARGE MODEL
+training:
+  batch_size: 4  # Reduced for larger model
+  num_epochs: 200  # More epochs
+  num_workers: 8
+  pin_memory: true
+  
+  # Optimizer
+  optimizer:
+    type: "AdamW"
+    lr: 0.0003  # Reduced from 0.001
+    weight_decay: 0.01  # Increased regularization
+    betas: [0.9, 0.999]
+  
+  # Learning rate scheduler - Cosine with warmup
+  scheduler:
+    type: "CosineAnnealingWarmRestarts"
+    T_0: 50
+    T_mult: 2
+    eta_min: 0.000001
+  
+  # Warmup
+  warmup:
+    epochs: 5
+    start_lr: 0.00001
+  
+  # Training strategies
+  mixed_precision: true
+  gradient_clip_norm: 1.0
+  gradient_accumulation_steps: 8  # Effective batch = 4 * 8 = 32
+  
+  # Label smoothing
+  label_smoothing: 0.1
+  
+  # Checkpointing
+  save_freq: 10
+  save_best: true
+  early_stopping:
+    patience: 30  # Increased from 15
+    min_delta: 0.001
+
+# Evaluation
+evaluation:
+  batch_size: 16
+  top_k: [1, 5]
+  
+# Logging
+logging:
+  log_dir: "./runs"
+  tensorboard: true
+  log_freq: 10
+  
+# Reproducibility
+seed: 42
+
+# Device
+device: "cuda"
+multi_gpu: false
+
+# Flags
+use_large_model: true  # Flag to use new large model

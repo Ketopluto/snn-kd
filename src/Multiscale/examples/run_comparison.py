@@ -5,12 +5,71 @@ Example script for running complete evaluation and comparison.
 import torch
 import yaml
 import argparse
+import sys
+import os
 from pathlib import Path
 
+# Add parent directory to path for imports
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
 from models import SNNStudent
-from data import get_ucf101_loaders, get_ucf101_transforms
+from models.snn_student_large import snn_student_small, snn_student_medium, snn_student_large
+from data import get_ucf101_csv_loaders, get_ucf101_csv_transforms
 from evaluation import SNNComparator, SNNVisualizer
 from utils import setup_logger
+
+
+def create_model(config: dict):
+    """Create SNN model based on config settings (same logic as training scripts)."""
+    use_large = config.get('use_large_model', False)
+    model_cfg = config['model']['student']
+    num_classes = config['dataset']['num_classes']
+    
+    if use_large:
+        arch = model_cfg.get('architecture', 'snn_student_medium')
+        if arch == 'snn_student_small':
+            model = snn_student_small(
+                num_classes=num_classes,
+                timesteps=model_cfg['timesteps'],
+                tau=model_cfg.get('tau', 2.0),
+                v_threshold=model_cfg.get('v_threshold', 1.0),
+                surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+                alpha=model_cfg.get('alpha', 2.0),
+                dropout=model_cfg.get('dropout', 0.3)
+            )
+        elif arch == 'snn_student_large':
+            model = snn_student_large(
+                num_classes=num_classes,
+                timesteps=model_cfg['timesteps'],
+                tau=model_cfg.get('tau', 2.0),
+                v_threshold=model_cfg.get('v_threshold', 1.0),
+                surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+                alpha=model_cfg.get('alpha', 2.0),
+                dropout=model_cfg.get('dropout', 0.3)
+            )
+        else:  # snn_student_medium (default)
+            model = snn_student_medium(
+                num_classes=num_classes,
+                timesteps=model_cfg['timesteps'],
+                tau=model_cfg.get('tau', 2.0),
+                v_threshold=model_cfg.get('v_threshold', 1.0),
+                surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+                alpha=model_cfg.get('alpha', 2.0),
+                dropout=model_cfg.get('dropout', 0.3)
+            )
+    else:
+        # Original small model
+        model = SNNStudent(
+            num_classes=num_classes,
+            timesteps=model_cfg['timesteps'],
+            tau=model_cfg.get('tau', 2.0),
+            v_threshold=model_cfg.get('v_threshold', 1.0),
+            v_reset=model_cfg.get('v_reset', 0.0),
+            surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+            alpha=model_cfg.get('alpha', 2.0)
+        )
+    
+    return model
 
 
 def run_comparison(
@@ -44,49 +103,38 @@ def run_comparison(
     # Load data
     print("Loading dataset...")
     if dataset == "ucf101":
-        train_transform, val_transform = get_ucf101_transforms(config)
-        _, val_loader = get_ucf101_loaders(
+        train_transform, val_transform = get_ucf101_csv_transforms(config)
+        _, val_loader = get_ucf101_csv_loaders(
             root=config['dataset']['root'],
-            annotation_path=config['dataset']['annotation_path'],
             batch_size=config['evaluation']['batch_size'],
             num_workers=4,
             frames_per_clip=config['dataset']['frames_per_clip'],
             train_transform=train_transform,
-            val_transform=val_transform
+            val_transform=val_transform,
+            pin_memory=False
         )
     else:
         raise ValueError(f"Dataset {dataset} not supported yet")
     
-    # Load models
+    # Load models (supports both small and large architectures based on config)
     print("Loading models...")
     
+    use_large = config.get('use_large_model', False)
+    arch = config['model']['student'].get('architecture', 'snn_student_medium') if use_large else 'SNNStudent'
+    print(f"Using architecture: {arch} (use_large_model={use_large})")
+    
     # Distilled model
-    distilled_model = SNNStudent(
-        num_classes=config['dataset']['num_classes'],
-        timesteps=config['model']['student']['timesteps'],
-        tau=config['model']['student']['tau'],
-        v_threshold=config['model']['student']['v_threshold'],
-        v_reset=config['model']['student']['v_reset'],
-        surrogate_function=config['model']['student']['surrogate_function'],
-        alpha=config['model']['student']['alpha']
-    )
+    distilled_model = create_model(config)
     distilled_ckpt = torch.load(distilled_checkpoint, map_location=device)
     distilled_model.load_state_dict(distilled_ckpt['model_state_dict'])
-    print(f"Distilled model loaded (Epoch: {distilled_ckpt['epoch']}, Best Acc: {distilled_ckpt.get('best_acc', 'N/A')})")
+    print(f"Distilled model loaded (Epoch: {distilled_ckpt['epoch']}, Best Acc: {distilled_ckpt.get('best_acc', 'N/A')}, Params: {distilled_model.get_num_parameters():,})")
     
     # Vanilla model
-    vanilla_model = SNNStudent(
-        num_classes=config['dataset']['num_classes'],
-        timesteps=config['model']['student']['timesteps'],
-        tau=config['model']['student']['tau'],
-        v_threshold=config['model']['student']['v_threshold'],
-        v_reset=config['model']['student']['v_reset'],
-        surrogate_function=config['model']['student']['surrogate_function'],
-        alpha=config['model']['student']['alpha']
-    )
+    vanilla_model = create_model(config)
     vanilla_ckpt = torch.load(vanilla_checkpoint, map_location=device)
     vanilla_model.load_state_dict(vanilla_ckpt['model_state_dict'])
-    print(f"Vanilla model loaded (Epoch: {vanilla_ckpt['epoch']}, Best Acc: {vanilla_ckpt.get('best_acc', 'N/A')})")
+    print(f"Vanilla model loaded (Epoch: {vanilla_ckpt['epoch']}, Best Acc: {vanilla_ckpt.get('best_acc', 'N/A')}, Params: {vanilla_model.get_num_parameters():,})")
+
     
     # Run comparison
     print("\n" + "="*60)

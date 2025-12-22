@@ -63,7 +63,7 @@ distillation:
 # Training
 training:
   batch_size: 4  # Optimized for 4GB GPU (RTX 3050)
-  num_epochs: 100
+  num_epochs: 25
   num_workers: 2  # Reduced from 8 to save memory
   pin_memory: true
   

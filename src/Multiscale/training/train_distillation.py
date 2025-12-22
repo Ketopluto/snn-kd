@@ -5,7 +5,7 @@ Knowledge Distillation Training Script (MViT Teacher → SNN Student).
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from torch.cuda.amp import autocast
+from torch.amp import autocast
 from tqdm import tqdm
 import yaml
 import argparse
@@ -19,12 +19,66 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from models import SNNStudent, MViTTeacher
+from models.snn_student_large import snn_student_small, snn_student_medium, snn_student_large
 from losses import KnowledgeDistillationLoss
 from data import get_ucf101_csv_loaders, get_ucf101_csv_transforms, get_kinetics_loaders, get_kinetics_transforms
 from utils import set_seed, setup_logger, get_tensorboard_writer
 from training.trainer import Trainer
 
 logger = logging.getLogger("KD_SNN")
+
+
+def create_model(config: dict) -> nn.Module:
+    """Create SNN model based on config settings."""
+    use_large = config.get('use_large_model', False)
+    model_cfg = config['model']['student']
+    num_classes = config['dataset']['num_classes']
+    
+    if use_large:
+        arch = model_cfg.get('architecture', 'snn_student_medium')
+        if arch == 'snn_student_small':
+            model = snn_student_small(
+                num_classes=num_classes,
+                timesteps=model_cfg['timesteps'],
+                tau=model_cfg.get('tau', 2.0),
+                v_threshold=model_cfg.get('v_threshold', 1.0),
+                surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+                alpha=model_cfg.get('alpha', 2.0),
+                dropout=model_cfg.get('dropout', 0.3)
+            )
+        elif arch == 'snn_student_large':
+            model = snn_student_large(
+                num_classes=num_classes,
+                timesteps=model_cfg['timesteps'],
+                tau=model_cfg.get('tau', 2.0),
+                v_threshold=model_cfg.get('v_threshold', 1.0),
+                surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+                alpha=model_cfg.get('alpha', 2.0),
+                dropout=model_cfg.get('dropout', 0.3)
+            )
+        else:  # snn_student_medium (default)
+            model = snn_student_medium(
+                num_classes=num_classes,
+                timesteps=model_cfg['timesteps'],
+                tau=model_cfg.get('tau', 2.0),
+                v_threshold=model_cfg.get('v_threshold', 1.0),
+                surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+                alpha=model_cfg.get('alpha', 2.0),
+                dropout=model_cfg.get('dropout', 0.3)
+            )
+    else:
+        # Original small model
+        model = SNNStudent(
+            num_classes=num_classes,
+            timesteps=model_cfg['timesteps'],
+            tau=model_cfg.get('tau', 2.0),
+            v_threshold=model_cfg.get('v_threshold', 1.0),
+            v_reset=model_cfg.get('v_reset', 0.0),
+            surrogate_function=model_cfg.get('surrogate_function', 'ATan'),
+            alpha=model_cfg.get('alpha', 2.0)
+        )
+    
+    return model
 
 
 class DistillationTrainer(Trainer):
@@ -50,6 +104,9 @@ class DistillationTrainer(Trainer):
         self.config = config
         self.teacher = teacher.to(self.device)
         self.teacher.eval()  # Teacher is always in eval mode
+        
+        # Gradient accumulation
+        self.accumulation_steps = config['training'].get('gradient_accumulation_steps', 1)
         
         # Distillation loss
         self.criterion = KnowledgeDistillationLoss(
@@ -93,7 +150,9 @@ class DistillationTrainer(Trainer):
         running_acc_top1 = 0.0
         running_acc_top5 = 0.0
         
-        pbar = tqdm(train_loader, desc=f"Epoch {epoch} [Distillation]")
+        pbar = tqdm(train_loader, desc=f"Epoch {epoch} [Distillation]",
+                    ncols=100, leave=True, position=0,
+                    miniters=10, mininterval=2.0)
         
         for batch_idx, (videos, labels) in enumerate(pbar):
             videos = videos.to(self.device)
@@ -102,11 +161,13 @@ class DistillationTrainer(Trainer):
             # Rearrange from (B, T, C, H, W) to (B, C, T, H, W)
             videos = videos.permute(0, 2, 1, 3, 4)
             
-            self.optimizer.zero_grad()
+            # Zero gradients at the start of accumulation
+            if batch_idx % self.accumulation_steps == 0:
+                self.optimizer.zero_grad()
             
             # Mixed precision training
             if self.mixed_precision:
-                with autocast():
+                with autocast('cuda'):
                     # Teacher forward pass (no gradients)
                     with torch.no_grad():
                         teacher_logits = self.teacher(videos)
@@ -114,7 +175,9 @@ class DistillationTrainer(Trainer):
                     
                     # Student forward pass
                     student_logits = self.model(videos)
-                    student_spikes = self.model.get_spike_maps().get('conv3', student_logits)
+                    # Support both large (stage5) and small (conv3) model spike maps
+                    spike_maps = self.model.get_spike_maps()
+                    student_spikes = spike_maps.get('stage5', spike_maps.get('conv3', student_logits))
                     
                     # Compute distillation loss
                     total_loss, loss_dict = self.criterion(
@@ -124,11 +187,15 @@ class DistillationTrainer(Trainer):
                         student_spikes=student_spikes,
                         labels=labels
                     )
+                    total_loss = total_loss / self.accumulation_steps  # Scale for accumulation
                 
                 self.scaler.scale(total_loss).backward()
-                self.clip_gradients()
-                self.scaler.step(self.optimizer)
-                self.scaler.update()
+                
+                # Step optimizer every accumulation_steps
+                if (batch_idx + 1) % self.accumulation_steps == 0:
+                    self.clip_gradients()
+                    self.scaler.step(self.optimizer)
+                    self.scaler.update()
             else:
                 # Teacher forward pass
                 with torch.no_grad():
@@ -137,7 +204,9 @@ class DistillationTrainer(Trainer):
                 
                 # Student forward pass
                 student_logits = self.model(videos)
-                student_spikes = self.model.get_spike_maps().get('conv3', student_logits)
+                # Support both large (stage5) and small (conv3) model spike maps
+                spike_maps = self.model.get_spike_maps()
+                student_spikes = spike_maps.get('stage5', spike_maps.get('conv3', student_logits))
                 
                 # Compute loss
                 total_loss, loss_dict = self.criterion(
@@ -147,10 +216,14 @@ class DistillationTrainer(Trainer):
                     student_spikes=student_spikes,
                     labels=labels
                 )
+                total_loss = total_loss / self.accumulation_steps  # Scale for accumulation
                 
                 total_loss.backward()
-                self.clip_gradients()
-                self.optimizer.step()
+                
+                # Step optimizer every accumulation_steps
+                if (batch_idx + 1) % self.accumulation_steps == 0:
+                    self.clip_gradients()
+                    self.optimizer.step()
             
             # Compute accuracy
             acc = self.compute_accuracy(student_logits, labels, topk=(1, 5))
@@ -218,7 +291,9 @@ class DistillationTrainer(Trainer):
         running_acc_top1 = 0.0
         running_acc_top5 = 0.0
         
-        pbar = tqdm(val_loader, desc="Validation")
+        pbar = tqdm(val_loader, desc="Validation",
+                    ncols=100, leave=True, position=0,
+                    miniters=10, mininterval=2.0)
         
         with torch.no_grad():
             for videos, labels in pbar:
@@ -314,16 +389,8 @@ def train_distillation(config_path: str, dataset: str = "ucf101"):
     
     logger.info(f"Loaded MViT Teacher with {teacher.get_num_parameters():,} parameters")
     
-    # Create student model
-    student = SNNStudent(
-        num_classes=config['dataset']['num_classes'],
-        timesteps=config['model']['student']['timesteps'],
-        tau=config['model']['student']['tau'],
-        v_threshold=config['model']['student']['v_threshold'],
-        v_reset=config['model']['student']['v_reset'],
-        surrogate_function=config['model']['student']['surrogate_function'],
-        alpha=config['model']['student']['alpha']
-    )
+    # Create student model (supports both small and large architectures)
+    student = create_model(config)
     
     logger.info(f"Created SNN Student with {student.get_num_parameters():,} parameters")
     

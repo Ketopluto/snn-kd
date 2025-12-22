@@ -5,7 +5,7 @@ Base Trainer class for SNN training.
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
-from torch.cuda.amp import autocast, GradScaler
+from torch.amp import autocast, GradScaler
 from tqdm import tqdm
 from typing import Dict, Optional, Any
 import logging
