@@ -340,11 +340,16 @@ class DistillationTrainer(Trainer):
                 skipped_batches += 1
                 if skipped_batches % 10 == 1:
                     print(f"SKIPPING batch {batch_idx} due to exception: {e}")
-                self.optimizer.zero_grad()
-                # IMPORTANT: Reset scaler state if mixed precision is enabled
-                # This prevents "unscale_() has already been called" errors
-                if self.mixed_precision:
-                    self.scaler.update()
+                self.optimizer.zero_grad(set_to_none=True)
+                # Reset SNN neuron states after exception
+                from spikingjelly.activation_based import functional
+                functional.reset_net(self.model)
+                # Only call scaler.update() if scale() was called this iteration
+                if self.mixed_precision and self.scaler._scale is not None:
+                    try:
+                        self.scaler.update()
+                    except Exception:
+                        pass  # Scaler wasn't used this iteration, nothing to update
                 continue
         
         # Epoch metrics

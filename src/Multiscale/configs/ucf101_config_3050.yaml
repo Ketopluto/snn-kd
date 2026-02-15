@@ -18,8 +18,8 @@ dataset:
 
 # Data preprocessing
 preprocessing:
-  resize: 128          # Reduced from 256 to save VRAM
-  crop_size: 112       # Reduced from 224 to save VRAM (~4x less memory)
+  resize: 256
+  crop_size: 224       # MViT requires exactly 224x224 (fixed positional embeddings)
   mean: [0.45, 0.45, 0.45]
   std: [0.225, 0.225, 0.225]
   horizontal_flip_prob: 0.5
@@ -71,7 +71,7 @@ distillation:
 
 # Training - 200 epochs, memory-optimized for 4GB VRAM
 training:
-  batch_size: 2                        # Fits in 4GB with teacher + student
+  batch_size: 1                        # Minimal for 4GB with MViT teacher + SNN student
   num_epochs: 200
   num_workers: 2                       # Low to save RAM on laptop
   pin_memory: true
@@ -89,7 +89,7 @@ training:
   
   mixed_precision: true                # Essential for 4GB — halves memory
   gradient_clip_norm: 1.0
-  gradient_accumulation_steps: 4       # 2 × 4 = effective batch size 8
+  gradient_accumulation_steps: 8       # 1 × 8 = effective batch size 8
   
   save_freq: 10
   save_best: true

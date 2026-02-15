@@ -182,25 +182,8 @@ class VanillaSNNTrainer(Trainer):
                     
                     # Step optimizer every accumulation_steps
                     if (batch_idx + 1) % self.accumulation_steps == 0:
-                        # Unscale gradients BEFORE checking — this is the correct order
-                        self.scaler.unscale_(self.optimizer)
-                        
-                        # Check for NaN/Inf in unscaled gradients
-                        has_bad_grads = False
-                        for param in self.model.parameters():
-                            if param.grad is not None:
-                                if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
-                                    has_bad_grads = True
-                                    break
-                        
-                        if has_bad_grads:
-                            skipped_batches += 1
-                            if skipped_batches % 10 == 1:
-                                logger.warning(f"Batch {batch_idx}: NaN/Inf gradients detected, skipping step")
-                            self.optimizer.zero_grad(set_to_none=True)
-                            self.scaler.update()  # Let scaler reduce scale factor
-                            continue
-                        
+                        # clip_gradients() calls scaler.unscale_() internally,
+                        # then clips. scaler.step() skips if grads are inf/nan.
                         self.clip_gradients()
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
