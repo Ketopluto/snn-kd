@@ -204,7 +204,11 @@ class DistillationTrainer(Trainer):
                         
                         # Check for NaN/Inf - skip if detected
                         if torch.isnan(student_logits).any() or torch.isinf(student_logits).any():
-                            self.optimizer.zero_grad()
+                            self.optimizer.zero_grad(set_to_none=True)
+                            # Reset SNN neuron states to clear corrupted membrane potentials
+                            from spikingjelly.activation_based import functional
+                            functional.reset_net(self.model)
+                            self.scaler.update()
                             loss_dict = {'total': 0.0, 'ce': 0.0, 'samd': 0.0, 'kd': 0.0, 'nld': 0.0}
                             skipped_batches += 1
                             continue
@@ -222,7 +226,10 @@ class DistillationTrainer(Trainer):
                         
                         # Skip if loss is NaN/Inf
                         if torch.isnan(total_loss) or torch.isinf(total_loss):
-                            self.optimizer.zero_grad()
+                            self.optimizer.zero_grad(set_to_none=True)
+                            from spikingjelly.activation_based import functional
+                            functional.reset_net(self.model)
+                            self.scaler.update()
                             loss_dict = {'total': 0.0, 'ce': 0.0, 'samd': 0.0, 'kd': 0.0, 'nld': 0.0}
                             skipped_batches += 1
                             continue

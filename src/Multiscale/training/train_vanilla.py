@@ -154,38 +154,53 @@ class VanillaSNNTrainer(Trainer):
                         outputs = self.model(videos)
                         loss = self.criterion(outputs, labels)
                         
-                        # Check for NaN/Inf in loss
+                        # Check for NaN/Inf in outputs or loss
+                        if torch.isnan(outputs).any() or torch.isinf(outputs).any():
+                            skipped_batches += 1
+                            if skipped_batches % 10 == 1:
+                                logger.warning(f"Batch {batch_idx}: NaN/Inf in model outputs, skipping")
+                            self.optimizer.zero_grad(set_to_none=True)
+                            # Reset SNN neuron states to clear any corrupted membrane potentials
+                            from spikingjelly.activation_based import functional
+                            functional.reset_net(self.model)
+                            self.scaler.update()
+                            continue
+                        
                         if torch.isnan(loss) or torch.isinf(loss):
                             skipped_batches += 1
                             if skipped_batches % 10 == 1:
                                 logger.warning(f"Batch {batch_idx}: NaN/Inf loss detected, skipping batch")
-                            self.optimizer.zero_grad()
+                            self.optimizer.zero_grad(set_to_none=True)
+                            from spikingjelly.activation_based import functional
+                            functional.reset_net(self.model)
+                            self.scaler.update()
                             continue
                         
                         loss = loss / self.accumulation_steps  # Scale loss for accumulation
                     
                     self.scaler.scale(loss).backward()
                     
-                    # Check for NaN/Inf in gradients
-                    has_bad_grads = False
-                    for param in self.model.parameters():
-                        if param.grad is not None:
-                            if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
-                                has_bad_grads = True
-                                break
-                    
-                    if has_bad_grads:
-                        skipped_batches += 1
-                        if skipped_batches % 10 == 1:
-                            logger.warning(f"Batch {batch_idx}: NaN/Inf gradients detected, skipping")
-                        self.optimizer.zero_grad(set_to_none=True)
-                        # MUST call scaler.update() so it can reduce scale factor
-                        # after overflow. Without this, the same NaN recurs endlessly.
-                        self.scaler.update()
-                        continue
-                    
                     # Step optimizer every accumulation_steps
                     if (batch_idx + 1) % self.accumulation_steps == 0:
+                        # Unscale gradients BEFORE checking — this is the correct order
+                        self.scaler.unscale_(self.optimizer)
+                        
+                        # Check for NaN/Inf in unscaled gradients
+                        has_bad_grads = False
+                        for param in self.model.parameters():
+                            if param.grad is not None:
+                                if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
+                                    has_bad_grads = True
+                                    break
+                        
+                        if has_bad_grads:
+                            skipped_batches += 1
+                            if skipped_batches % 10 == 1:
+                                logger.warning(f"Batch {batch_idx}: NaN/Inf gradients detected, skipping step")
+                            self.optimizer.zero_grad(set_to_none=True)
+                            self.scaler.update()  # Let scaler reduce scale factor
+                            continue
+                        
                         self.clip_gradients()
                         self.scaler.step(self.optimizer)
                         self.scaler.update()
