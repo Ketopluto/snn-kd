@@ -145,64 +145,56 @@ class SNNStudent(nn.Module):
         """
         Forward pass through SNN.
         
+        This is a 3D CNN with LIF neurons. The video's temporal dimension (T) serves
+        as the SNN temporal processing - LIF neurons accumulate membrane potential
+        as the 3D convolutions process spatiotemporal features.
+        
         Args:
-            x: Input tensor of shape (B, C, T, H, W)
+            x: Input tensor of shape (B, C, T, H, W) where T is number of video frames
             
         Returns:
             Output logits of shape (B, num_classes)
         """
-        # Reset neuron states
+        # Reset neuron states at the start of each forward pass
         functional.reset_net(self)
-        
-        # Rearrange input from (B, C, T, H, W) to (T, B, C, H, W) for temporal processing
-        # But we need (T, B, C, D, H, W) for 3D conv
-        # Actually, for video, input is (B, C, T, H, W) where T is frames
-        # We need to convert to (T_steps, B, C, T_frames, H, W)
         
         batch_size = x.shape[0]
         
-        # Repeat input for timesteps
-        # Input: (B, C, T_frames, H, W)
-        # We'll process each timestep
-        outputs = []
+        # Process entire video through 3D CNN + SNN
+        # The temporal dimension is handled by 3D convolutions
+        # LIF neurons accumulate membrane potential through the network
         
-        for t in range(self.timesteps):
-            # Layer 1
-            out = self.conv1(x)
-            self.spike_maps['conv1'] = out.clone().detach()
-            out = self.pool1(out)
-            
-            # Layer 2
-            out = self.conv2(out)
-            out = self.res2(out)
-            self.spike_maps['conv2'] = out.clone().detach()
-            out = self.pool2(out)
-            
-            # Layer 3
-            out = self.conv3(out)
-            out = self.res3(out)
-            self.spike_maps['conv3'] = out.clone().detach()
-            out = self.pool3(out)
-            
-            # Adaptive pooling: (B, C, T, H, W) -> (B, C, 1, 1, 1)
-            out = self.adaptive_pool(out)
-            
-            # Flatten: (B, C, 1, 1, 1) -> (B, C)
-            out = out.view(batch_size, -1)
-            
-            # FC layers
-            out = self.fc1(out)
-            out = self.lif_fc(out)
-            self.spike_maps['fc'] = out.clone().detach()
-            
-            out = self.fc2(out)
-            
-            outputs.append(out)
+        # Layer 1
+        out = self.conv1(x)
+        self.spike_maps['conv1'] = out.clone()
+        out = self.pool1(out)
         
-        # Average outputs over timesteps
-        output = torch.stack(outputs).mean(dim=0)
+        # Layer 2
+        out = self.conv2(out)
+        out = self.res2(out)
+        self.spike_maps['conv2'] = out.clone()
+        out = self.pool2(out)
         
-        return output
+        # Layer 3
+        out = self.conv3(out)
+        out = self.res3(out)
+        self.spike_maps['conv3'] = out.clone()
+        out = self.pool3(out)
+        
+        # Adaptive pooling: (B, C, T, H, W) -> (B, C, 1, 1, 1)
+        out = self.adaptive_pool(out)
+        
+        # Flatten: (B, C, 1, 1, 1) -> (B, C)
+        out = out.view(batch_size, -1)
+        
+        # FC layers
+        out = self.fc1(out)
+        out = self.lif_fc(out)
+        self.spike_maps['fc'] = out.clone()
+        
+        out = self.fc2(out)
+        
+        return out
     
     def get_spike_maps(self) -> Dict[str, torch.Tensor]:
         """
