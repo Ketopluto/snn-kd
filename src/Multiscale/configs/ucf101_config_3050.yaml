@@ -1,0 +1,118 @@
+# UCF-101 Knowledge Distillation Configuration - RTX 3050 (4GB VRAM)
+# 4-Phase Curriculum Learning for SNN Distillation - 200 EPOCHS
+# Memory-optimized: batch=2, accum=4 → effective batch=8
+
+use_large_model: false  # Use smaller student model for 4GB VRAM
+
+# Dataset
+dataset:
+  name: "UCF101"
+  root: "../../data/UCF-FULL"
+  annotation_path: "../../data/UCF-FULL"
+  frames_per_clip: 16
+  step_between_clips: 1
+  num_classes: 101
+  train_split: "train"
+  test_split: "test"
+  val_split: "val"
+
+# Data preprocessing
+preprocessing:
+  resize: 128          # Reduced from 256 to save VRAM
+  crop_size: 112       # Reduced from 224 to save VRAM (~4x less memory)
+  mean: [0.45, 0.45, 0.45]
+  std: [0.225, 0.225, 0.225]
+  horizontal_flip_prob: 0.5
+  color_jitter:
+    brightness: 0.4
+    contrast: 0.4
+    saturation: 0.4
+    hue: 0.1
+
+# Model Architecture
+model:
+  # SNN Student (small model for 4GB)
+  student:
+    timesteps: 4
+    surrogate_function: "ATan"
+    alpha: 2.0
+    neuron_type: "LIF"
+    tau: 2.0
+    v_threshold: 1.0
+    v_reset: 0.0
+    detach_reset: true
+    dropout: 0.3
+    backend: "cupy"
+    
+  # MViT Teacher (frozen, loaded per-batch)
+  teacher:
+    arch: "mvit_v1_b"
+    pretrained: "KINETICS400_V1"
+    freeze: true
+    feature_layer: -2
+
+# ============================================================
+# Knowledge Distillation - 4-Phase Curriculum (200 epochs)
+# ============================================================
+# Phase 1 (1-30):   Spike Formation    - CE=1.0, SAMD=0.05, KD=0.0
+# Phase 2 (31-80):  Temporal Stab      - CE=1.0, SAMD=0.20, KD=0.10
+# Phase 3 (81-140): KD Integration     - CE=1.0, SAMD=0.25, KD=0.25
+# Phase 4 (141-200): KD Refinement     - CE=1.0, SAMD=0.25, KD=0.35
+# ============================================================
+distillation:
+  loss_weights:
+    ce: 1.0
+    samd: 0.25
+    kd: 0.35
+  
+  use_curriculum: true
+  temperature: 4.0
+  noise_lambda: 0.05
+
+# Training - 200 epochs, memory-optimized for 4GB VRAM
+training:
+  batch_size: 2                        # Fits in 4GB with teacher + student
+  num_epochs: 200
+  num_workers: 2                       # Low to save RAM on laptop
+  pin_memory: true
+  
+  optimizer:
+    type: "AdamW"
+    lr: 0.0001
+    weight_decay: 0.01
+    betas: [0.9, 0.999]
+  
+  scheduler:
+    type: "CosineAnnealingLR"
+    T_max: 200
+    eta_min: 0.00001
+  
+  mixed_precision: true                # Essential for 4GB — halves memory
+  gradient_clip_norm: 1.0
+  gradient_accumulation_steps: 4       # 2 × 4 = effective batch size 8
+  
+  save_freq: 10
+  save_best: true
+  
+  min_epochs_before_stopping: 200      # No early stopping
+  early_stopping:
+    patience: 200
+    min_delta: 0.001
+
+# Evaluation
+evaluation:
+  batch_size: 4                        # Can fit more during eval (no grads)
+  top_k: [1, 5]
+  
+# Logging
+logging:
+  log_dir: "./runs"
+  tensorboard: true
+  log_freq: 10
+
+# Reproducibility
+seed: 42
+
+# Device
+device: "cuda"
+multi_gpu: false
