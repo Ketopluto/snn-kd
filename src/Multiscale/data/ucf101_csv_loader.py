@@ -145,7 +145,7 @@ class UCF101CSV(Dataset):
         
         # Convert to tensor: (T, H, W, C) -> (T, C, H, W)
         frames = np.stack(frames)
-        frames = torch.from_numpy(frames).permute(0, 3, 1, 2).float()
+        frames = torch.from_numpy(frames).permute(0, 3, 1, 2).float() / 255.0
         
         return frames
 
@@ -221,9 +221,105 @@ def get_ucf101_csv_loaders(
         raise
 
 
+class VideoTransform:
+    """
+    Wrapper to apply image transforms to each frame of a video tensor.
+    Video shape: (T, C, H, W)
+    """
+    def __init__(self, transform):
+        self.transform = transform
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        # video shape: (T, C, H, W)
+        # Apply transform to each frame
+        frames = []
+        for t in range(video.shape[0]):
+            frame = video[t]  # (C, H, W)
+            frame = self.transform(frame)
+            frames.append(frame)
+        return torch.stack(frames)  # (T, C, H, W)
+
+
+class VideoResize:
+    """Resize each frame of a video to the given size."""
+    def __init__(self, size):
+        self.size = size
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        # video shape: (T, C, H, W)
+        import torch.nn.functional as F
+        # Resize expects (N, C, H, W)
+        resized = F.interpolate(video, size=(self.size, self.size), mode='bilinear', align_corners=False)
+        return resized
+
+
+class VideoCenterCrop:
+    """Center crop each frame of a video."""
+    def __init__(self, size):
+        self.size = size
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        # video shape: (T, C, H, W)
+        T, C, H, W = video.shape
+        crop_h, crop_w = self.size, self.size
+        start_h = (H - crop_h) // 2
+        start_w = (W - crop_w) // 2
+        return video[:, :, start_h:start_h+crop_h, start_w:start_w+crop_w]
+
+
+class VideoRandomCrop:
+    """Random crop each frame of a video (same crop for all frames)."""
+    def __init__(self, size):
+        self.size = size
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        # video shape: (T, C, H, W)
+        T, C, H, W = video.shape
+        crop_h, crop_w = self.size, self.size
+        start_h = torch.randint(0, max(1, H - crop_h + 1), (1,)).item()
+        start_w = torch.randint(0, max(1, W - crop_w + 1), (1,)).item()
+        return video[:, :, start_h:start_h+crop_h, start_w:start_w+crop_w]
+
+
+class VideoRandomHorizontalFlip:
+    """Random horizontal flip for video (same for all frames)."""
+    def __init__(self, p=0.5):
+        self.p = p
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        if torch.rand(1).item() < self.p:
+            return video.flip(dims=[3])  # Flip W dimension
+        return video
+
+
+class VideoNormalize:
+    """Normalize video frames."""
+    def __init__(self, mean, std):
+        self.mean = torch.tensor(mean).view(1, 3, 1, 1)
+        self.std = torch.tensor(std).view(1, 3, 1, 1)
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        # video shape: (T, C, H, W)
+        return (video - self.mean) / self.std
+
+
+class VideoCompose:
+    """Compose multiple video transforms."""
+    def __init__(self, transforms):
+        self.transforms = transforms
+    
+    def __call__(self, video: torch.Tensor) -> torch.Tensor:
+        for t in self.transforms:
+            video = t(video)
+        return video
+
+
 def get_ucf101_csv_transforms(config: dict) -> Tuple[Callable, Callable]:
     """
     Get UCF-101 data transformations from config.
+    
+    These transforms are designed for VIDEO tensors (T, C, H, W),
+    applying spatial transforms consistently across all frames.
     
     Args:
         config: Configuration dictionary
@@ -233,33 +329,26 @@ def get_ucf101_csv_transforms(config: dict) -> Tuple[Callable, Callable]:
     """
     preproc = config['preprocessing']
     
-    # Training transforms
-    train_transform = transforms.Compose([
-        transforms.Resize(preproc['resize']),
-        transforms.RandomCrop(preproc['crop_size']),
-        transforms.RandomHorizontalFlip(p=preproc['horizontal_flip_prob']),
-        transforms.ColorJitter(
-            brightness=preproc['color_jitter']['brightness'],
-            contrast=preproc['color_jitter']['contrast'],
-            saturation=preproc['color_jitter']['saturation'],
-            hue=preproc['color_jitter']['hue']
-        ),
-        transforms.ConvertImageDtype(torch.float32),
-        transforms.Normalize(
+    # Training transforms (applied to video tensors)
+    train_transform = VideoCompose([
+        VideoResize(preproc['resize']),
+        VideoRandomCrop(preproc['crop_size']),
+        VideoRandomHorizontalFlip(p=preproc['horizontal_flip_prob']),
+        VideoNormalize(
             mean=preproc['mean'],
             std=preproc['std']
         )
     ])
     
     # Validation transforms
-    val_transform = transforms.Compose([
-        transforms.Resize(preproc['resize']),
-        transforms.CenterCrop(preproc['crop_size']),
-        transforms.ConvertImageDtype(torch.float32),
-        transforms.Normalize(
+    val_transform = VideoCompose([
+        VideoResize(preproc['resize']),
+        VideoCenterCrop(preproc['crop_size']),
+        VideoNormalize(
             mean=preproc['mean'],
             std=preproc['std']
         )
     ])
     
     return train_transform, val_transform
+

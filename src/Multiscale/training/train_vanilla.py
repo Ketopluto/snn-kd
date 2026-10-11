@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Dict
 import sys
 import os
+import json
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -128,6 +129,8 @@ class VanillaSNNTrainer(Trainer):
         running_loss = 0.0
         running_acc_top1 = 0.0
         running_acc_top5 = 0.0
+        valid_batches = 0
+        skipped_batches = 0
         
         pbar = tqdm(train_loader, desc=f"Epoch {epoch} [Train]", 
                     ncols=100, leave=True, position=0, 
@@ -144,61 +147,129 @@ class VanillaSNNTrainer(Trainer):
             if batch_idx % self.accumulation_steps == 0:
                 self.optimizer.zero_grad()
             
-            # Mixed precision forward pass
-            if self.mixed_precision:
-                with autocast('cuda'):
+            try:
+                # Mixed precision forward pass
+                if self.mixed_precision:
+                    with autocast('cuda'):
+                        outputs = self.model(videos)
+                        loss = self.criterion(outputs, labels)
+                        
+                        # Check for NaN/Inf in outputs or loss
+                        if torch.isnan(outputs).any() or torch.isinf(outputs).any():
+                            skipped_batches += 1
+                            if skipped_batches % 10 == 1:
+                                logger.warning(f"Batch {batch_idx}: NaN/Inf in model outputs, skipping")
+                            self.optimizer.zero_grad(set_to_none=True)
+                            # Reset SNN neuron states to clear any corrupted membrane potentials
+                            from spikingjelly.activation_based import functional
+                            functional.reset_net(self.model)
+                            self.scaler.update()
+                            continue
+                        
+                        if torch.isnan(loss) or torch.isinf(loss):
+                            skipped_batches += 1
+                            if skipped_batches % 10 == 1:
+                                logger.warning(f"Batch {batch_idx}: NaN/Inf loss detected, skipping batch")
+                            self.optimizer.zero_grad(set_to_none=True)
+                            from spikingjelly.activation_based import functional
+                            functional.reset_net(self.model)
+                            self.scaler.update()
+                            continue
+                        
+                        loss = loss / self.accumulation_steps  # Scale loss for accumulation
+                    
+                    self.scaler.scale(loss).backward()
+                    
+                    # Step optimizer every accumulation_steps
+                    if (batch_idx + 1) % self.accumulation_steps == 0:
+                        # clip_gradients() calls scaler.unscale_() internally,
+                        # then clips. scaler.step() skips if grads are inf/nan.
+                        self.clip_gradients()
+                        self.scaler.step(self.optimizer)
+                        self.scaler.update()
+                else:
                     outputs = self.model(videos)
                     loss = self.criterion(outputs, labels)
+                    
+                    # Check for NaN/Inf in loss
+                    if torch.isnan(loss) or torch.isinf(loss):
+                        skipped_batches += 1
+                        if skipped_batches % 10 == 1:
+                            logger.warning(f"Batch {batch_idx}: NaN/Inf loss detected, skipping batch")
+                        self.optimizer.zero_grad()
+                        continue
+                    
                     loss = loss / self.accumulation_steps  # Scale loss for accumulation
+                    loss.backward()
+                    
+                    # Check for NaN/Inf in gradients
+                    has_bad_grads = False
+                    for param in self.model.parameters():
+                        if param.grad is not None:
+                            if torch.isnan(param.grad).any() or torch.isinf(param.grad).any():
+                                has_bad_grads = True
+                                break
+                    
+                    if has_bad_grads:
+                        skipped_batches += 1
+                        if skipped_batches % 10 == 1:
+                            logger.warning(f"Batch {batch_idx}: NaN/Inf gradients detected, skipping")
+                        self.optimizer.zero_grad()
+                        continue
+                    
+                    # Step optimizer every accumulation_steps
+                    if (batch_idx + 1) % self.accumulation_steps == 0:
+                        self.clip_gradients()
+                        self.optimizer.step()
                 
-                self.scaler.scale(loss).backward()
+                # Compute accuracy
+                acc = self.compute_accuracy(outputs, labels, topk=(1, 5))
                 
-                # Step optimizer every accumulation_steps
-                if (batch_idx + 1) % self.accumulation_steps == 0:
-                    self.clip_gradients()
-                    self.scaler.step(self.optimizer)
-                    self.scaler.update()
-            else:
-                outputs = self.model(videos)
-                loss = self.criterion(outputs, labels)
-                loss = loss / self.accumulation_steps  # Scale loss for accumulation
-                loss.backward()
+                # Update metrics
+                running_loss += loss.item()
+                running_acc_top1 += acc['top1']
+                running_acc_top5 += acc['top5']
+                valid_batches += 1
                 
-                # Step optimizer every accumulation_steps
-                if (batch_idx + 1) % self.accumulation_steps == 0:
-                    self.clip_gradients()
-                    self.optimizer.step()
-            
-            # Compute accuracy
-            acc = self.compute_accuracy(outputs, labels, topk=(1, 5))
-            
-            # Update metrics
-            running_loss += loss.item()
-            running_acc_top1 += acc['top1']
-            running_acc_top5 += acc['top5']
-            
-            # Update progress bar
-            pbar.set_postfix({
-                'loss': f"{loss.item():.4f}",
-                'acc1': f"{acc['top1']:.2f}%",
-                'acc5': f"{acc['top5']:.2f}%"
-            })
-            
-            # TensorBoard logging
-            if batch_idx % self.config['logging']['log_freq'] == 0:
-                self.writer.add_scalar('Train/Loss', loss.item(), self.global_step)
-                self.writer.add_scalar('Train/Acc@1', acc['top1'], self.global_step)
-                self.writer.add_scalar('Train/Acc@5', acc['top5'], self.global_step)
+                # Update progress bar
+                pbar.set_postfix({
+                    'loss': f"{loss.item():.4f}",
+                    'acc1': f"{acc['top1']:.2f}%",
+                    'acc5': f"{acc['top5']:.2f}%",
+                    'skip': skipped_batches
+                })
+                
+                # TensorBoard logging
+                if batch_idx % self.config['logging']['log_freq'] == 0:
+                    self.writer.add_scalar('Train/Loss', loss.item(), self.global_step)
+                    self.writer.add_scalar('Train/Acc@1', acc['top1'], self.global_step)
+                    self.writer.add_scalar('Train/Acc@5', acc['top5'], self.global_step)
+                
+            except RuntimeError as e:
+                if "out of memory" in str(e).lower():
+                    logger.warning(f"Batch {batch_idx}: CUDA OOM, skipping batch")
+                    torch.cuda.empty_cache()
+                    self.optimizer.zero_grad()
+                    skipped_batches += 1
+                    continue
+                else:
+                    raise e
             
             self.global_step += 1
         
-        # Epoch metrics
-        num_batches = len(train_loader)
-        metrics = {
-            'loss': running_loss / num_batches,
-            'acc_top1': running_acc_top1 / num_batches,
-            'acc_top5': running_acc_top5 / num_batches
-        }
+        # Epoch metrics (use valid_batches to avoid NaN in metrics)
+        if valid_batches == 0:
+            logger.warning(f"Epoch {epoch}: All batches skipped! Check for numerical issues.")
+            metrics = {'loss': float('nan'), 'acc_top1': 0.0, 'acc_top5': 0.0}
+        else:
+            metrics = {
+                'loss': running_loss / valid_batches,
+                'acc_top1': running_acc_top1 / valid_batches,
+                'acc_top5': running_acc_top5 / valid_batches
+            }
+        
+        if skipped_batches > 0:
+            logger.warning(f"Epoch {epoch}: Skipped {skipped_batches}/{len(train_loader)} batches due to NaN/Inf")
         
         logger.info(
             f"Epoch {epoch} Train - "
@@ -320,6 +391,29 @@ def train_vanilla_snn(config_path: str, dataset: str = "ucf101"):
         )
     
     logger.info(f"Loaded {len(train_loader)} training batches, {len(val_loader)} validation batches")
+
+    # --- Save class_to_idx mapping for inference ---
+    try:
+        # The dataset might be wrapped (e.g., in a Subset), so we access the underlying dataset
+        dataset_for_mapping = train_loader.dataset
+        while hasattr(dataset_for_mapping, 'dataset'):
+            dataset_for_mapping = dataset_for_mapping.dataset
+            
+        if hasattr(dataset_for_mapping, 'class_to_idx'):
+            class_to_idx = dataset_for_mapping.class_to_idx
+            
+            # Place the mapping file in the experiment's root directory
+            base_dir = Path(config['logging']['log_dir']).parent
+            mapping_path = base_dir / "class_mapping.json"
+            
+            with open(mapping_path, 'w') as f:
+                json.dump(class_to_idx, f, indent=4)
+            logger.info(f"Saved class-to-index mapping to {mapping_path}")
+        else:
+            logger.warning("Could not find 'class_to_idx' on the dataset. Inference script may fail.")
+            
+    except Exception as e:
+        logger.warning(f"Could not save class_to_idx mapping: {e}")
     
     # Create model (supports both small and large architectures)
     model = create_model(config)
@@ -342,6 +436,10 @@ def train_vanilla_snn(config_path: str, dataset: str = "ucf101"):
         eta_min=config['training']['scheduler']['eta_min']
     )
     
+    # Determine checkpoint directory from config or use log_dir parent
+    base_dir = Path(config['logging']['log_dir']).parent
+    checkpoint_dir = config.get('checkpoint_dir', str(base_dir / f"checkpoints/vanilla_{dataset}"))
+    
     # Create trainer
     trainer = VanillaSNNTrainer(
         config=config,
@@ -351,7 +449,7 @@ def train_vanilla_snn(config_path: str, dataset: str = "ucf101"):
         device=device,
         mixed_precision=config['training']['mixed_precision'],
         gradient_clip_norm=config['training']['gradient_clip_norm'],
-        checkpoint_dir=f"./checkpoints/vanilla_{dataset}"
+        checkpoint_dir=checkpoint_dir
     )
     
     # Training loop
@@ -360,6 +458,27 @@ def train_vanilla_snn(config_path: str, dataset: str = "ucf101"):
     for epoch in range(1, config['training']['num_epochs'] + 1):
         # Train
         train_metrics = trainer.train_epoch(train_loader, epoch)
+        
+        # === BatchNorm Health Monitoring (research-grade) ===
+        bn_healthy = True
+        for name, module in trainer.model.named_modules():
+            if isinstance(module, nn.BatchNorm3d) and module.running_mean is not None:
+                mean_abs_max = module.running_mean.abs().max().item()
+                var_max = module.running_var.max().item()
+                if mean_abs_max > 100 or var_max > 10000:
+                    logger.error(
+                        f"CRITICAL: BatchNorm '{name}' has corrupted stats! "
+                        f"running_mean max: {mean_abs_max:.1f}, running_var max: {var_max:.1f}. "
+                        f"Halting training — check data normalization."
+                    )
+                    bn_healthy = False
+                    break
+        if not bn_healthy:
+            trainer.save_checkpoint(epoch, train_metrics, is_best=False)
+            raise RuntimeError(
+                "Training halted: BatchNorm running statistics are corrupted. "
+                "Check that input data is properly normalized to [0,1] range."
+            )
         
         # Validate
         val_metrics = trainer.validate(val_loader)

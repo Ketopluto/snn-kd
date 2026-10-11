@@ -69,15 +69,48 @@ class NLDLoss(nn.Module):
         Returns:
             NLD loss value
         """
+        # Check for NaN/Inf in inputs and handle gracefully
+        if torch.isnan(teacher_logits).any() or torch.isinf(teacher_logits).any():
+            print("WARNING: NaN/Inf detected in teacher_logits, returning zero loss")
+            return torch.tensor(0.0, device=teacher_logits.device, requires_grad=True)
+        
+        if torch.isnan(student_logits).any() or torch.isinf(student_logits).any():
+            print("WARNING: NaN/Inf detected in student_logits, returning zero loss")
+            return torch.tensor(0.0, device=student_logits.device, requires_grad=True)
+        
+        # Clamp logits to prevent extreme values that cause NaN in softmax
+        teacher_logits = torch.clamp(teacher_logits, min=-100, max=100)
+        student_logits = torch.clamp(student_logits, min=-100, max=100)
+        
         # Add noise to student logits
         noisy_student_logits = self.add_noise(student_logits)
         
-        # Apply temperature scaling
-        teacher_soft = F.softmax(teacher_logits / self.temperature, dim=1)
-        student_soft = F.log_softmax(noisy_student_logits / self.temperature, dim=1)
+        # Cast to float32 to prevent float16 underflow in softmax/KLDivLoss
+        # In float16, softmax can produce exact 0.0, then KLDivLoss computes
+        # target * log(target) = 0 * log(0) = 0 * (-inf) = NaN
+        teacher_logits_f32 = teacher_logits.float()
+        noisy_student_f32 = noisy_student_logits.float()
+        
+        # Apply temperature scaling with numerical stability
+        teacher_scaled = teacher_logits_f32 / self.temperature
+        student_scaled = noisy_student_f32 / self.temperature
+        
+        # Use log_softmax for numerical stability
+        teacher_soft = F.softmax(teacher_scaled, dim=1)
+        student_soft = F.log_softmax(student_scaled, dim=1)
+        
+        # Add epsilon for numerical stability
+        # Must be >= 6e-8 (smallest positive float16), using 1e-4 for safety
+        eps = 1e-4
+        teacher_soft = teacher_soft.clamp(min=eps)
         
         # Compute KL divergence
         loss = self.kl_div(student_soft, teacher_soft)
+        
+        # Check for NaN in loss
+        if torch.isnan(loss) or torch.isinf(loss):
+            print("WARNING: NaN/Inf in NLD loss computation, returning zero")
+            return torch.tensor(0.0, device=loss.device, requires_grad=True)
         
         # Scale by temperature squared
         loss = loss * (self.temperature ** 2)

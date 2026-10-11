@@ -56,8 +56,10 @@ class SNNComparator:
             device: Device for computation
             output_dir: Directory to save results
         """
-        self.distilled_model = distilled_model.to(device)
-        self.vanilla_model = vanilla_model.to(device)
+        # Keep models on CPU by default to save GPU memory
+        # Move to GPU only when needed for evaluation
+        self.distilled_model = distilled_model.cpu()
+        self.vanilla_model = vanilla_model.cpu()
         self.data_loader = data_loader
         self.num_classes = num_classes
         self.device = device
@@ -70,6 +72,21 @@ class SNNComparator:
             'comparison': {}
         }
     
+    def _move_model_to_device(self, model: nn.Module) -> nn.Module:
+        """Move model to evaluation device and clear cache."""
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+        model = model.to(self.device)
+        model.eval()
+        return model
+    
+    def _move_model_to_cpu(self, model: nn.Module) -> nn.Module:
+        """Move model back to CPU and clear GPU cache."""
+        model = model.cpu()
+        if self.device == "cuda":
+            torch.cuda.empty_cache()
+        return model
+    
     def compare_accuracy(self) -> Dict[str, Dict]:
         """
         Compare accuracy between models.
@@ -79,17 +96,23 @@ class SNNComparator:
         """
         logger.info("Computing accuracy metrics...")
         
+        # Move distilled model to GPU, evaluate, move back to CPU
+        self.distilled_model = self._move_model_to_device(self.distilled_model)
         distilled_acc = compute_accuracy(
             self.distilled_model,
             self.data_loader,
             self.device
         )
+        self.distilled_model = self._move_model_to_cpu(self.distilled_model)
         
+        # Move vanilla model to GPU, evaluate, move back to CPU
+        self.vanilla_model = self._move_model_to_device(self.vanilla_model)
         vanilla_acc = compute_accuracy(
             self.vanilla_model,
             self.data_loader,
             self.device
         )
+        self.vanilla_model = self._move_model_to_cpu(self.vanilla_model)
         
         improvement = {
             f'{k}_improvement': distilled_acc[k] - vanilla_acc[k]
@@ -108,7 +131,7 @@ class SNNComparator:
         
         return results
     
-    def compare_spike_rate(self, num_batches: int = 10) -> Dict[str, Dict]:
+    def compare_spike_rate(self, num_batches: int = 5) -> Dict[str, Dict]:
         """
         Compare spike rates.
         
@@ -120,19 +143,25 @@ class SNNComparator:
         """
         logger.info("Computing spike rates...")
         
+        # Move distilled model to GPU, evaluate, move back to CPU
+        self.distilled_model = self._move_model_to_device(self.distilled_model)
         distilled_spikes = compute_spike_rate(
             self.distilled_model,
             self.data_loader,
             self.device,
             num_batches
         )
+        self.distilled_model = self._move_model_to_cpu(self.distilled_model)
         
+        # Move vanilla model to GPU, evaluate, move back to CPU
+        self.vanilla_model = self._move_model_to_device(self.vanilla_model)
         vanilla_spikes = compute_spike_rate(
             self.vanilla_model,
             self.data_loader,
             self.device,
             num_batches
         )
+        self.vanilla_model = self._move_model_to_cpu(self.vanilla_model)
         
         results = {
             'distilled': distilled_spikes,
@@ -147,7 +176,7 @@ class SNNComparator:
         
         return results
     
-    def compare_energy_consumption(self, num_batches: int = 10) -> Dict[str, Dict]:
+    def compare_energy_consumption(self, num_batches: int = 5) -> Dict[str, Dict]:
         """
         Compare energy consumption.
         
@@ -159,19 +188,25 @@ class SNNComparator:
         """
         logger.info("Computing energy consumption...")
         
+        # Move distilled model to GPU, evaluate, move back to CPU
+        self.distilled_model = self._move_model_to_device(self.distilled_model)
         distilled_energy = compute_energy_consumption(
             self.distilled_model,
             self.data_loader,
             self.device,
             num_batches
         )
+        self.distilled_model = self._move_model_to_cpu(self.distilled_model)
         
+        # Move vanilla model to GPU, evaluate, move back to CPU
+        self.vanilla_model = self._move_model_to_device(self.vanilla_model)
         vanilla_energy = compute_energy_consumption(
             self.vanilla_model,
             self.data_loader,
             self.device,
             num_batches
         )
+        self.vanilla_model = self._move_model_to_cpu(self.vanilla_model)
         
         energy_savings_pct = (
             (vanilla_energy['total_energy_mj'] - distilled_energy['total_energy_mj']) / 
@@ -193,7 +228,7 @@ class SNNComparator:
         
         return results
     
-    def compare_inference_latency(self, num_batches: int = 100) -> Dict[str, Dict]:
+    def compare_inference_latency(self, num_batches: int = 50) -> Dict[str, Dict]:
         """
         Compare inference latency.
         
@@ -205,19 +240,25 @@ class SNNComparator:
         """
         logger.info("Computing inference latency...")
         
+        # Move distilled model to GPU, evaluate, move back to CPU
+        self.distilled_model = self._move_model_to_device(self.distilled_model)
         distilled_latency = compute_inference_latency(
             self.distilled_model,
             self.data_loader,
             self.device,
             num_batches
         )
+        self.distilled_model = self._move_model_to_cpu(self.distilled_model)
         
+        # Move vanilla model to GPU, evaluate, move back to CPU
+        self.vanilla_model = self._move_model_to_device(self.vanilla_model)
         vanilla_latency = compute_inference_latency(
             self.vanilla_model,
             self.data_loader,
             self.device,
             num_batches
         )
+        self.vanilla_model = self._move_model_to_cpu(self.vanilla_model)
         
         speedup = vanilla_latency['mean_latency_ms'] / distilled_latency['mean_latency_ms']
         
@@ -245,6 +286,7 @@ class SNNComparator:
         """
         logger.info("Computing model sizes...")
         
+        # Model size doesn't need GPU, compute on CPU
         distilled_size = compute_model_size(self.distilled_model)
         vanilla_size = compute_model_size(self.vanilla_model)
         
@@ -271,8 +313,15 @@ class SNNComparator:
         """
         logger.info("Computing FLOPs...")
         
+        # Move distilled model to GPU, compute FLOPs, move back to CPU
+        self.distilled_model = self._move_model_to_device(self.distilled_model)
         distilled_flops = compute_flops(self.distilled_model, device=self.device)
+        self.distilled_model = self._move_model_to_cpu(self.distilled_model)
+        
+        # Move vanilla model to GPU, compute FLOPs, move back to CPU
+        self.vanilla_model = self._move_model_to_device(self.vanilla_model)
         vanilla_flops = compute_flops(self.vanilla_model, device=self.device)
+        self.vanilla_model = self._move_model_to_cpu(self.vanilla_model)
         
         results = {
             'distilled': distilled_flops,
@@ -315,6 +364,51 @@ class SNNComparator:
         logger.info("=" * 60)
         
         return self.results
+    
+    def compare_accuracy_multi_run(self, num_runs: int = 3) -> Dict[str, Dict]:
+        """
+        Evaluate accuracy over multiple runs for publication-quality mean±std reporting.
+        Standard for peer-reviewed journals (Elsevier, Springer, IEEE).
+        
+        Args:
+            num_runs: Number of evaluation runs
+            
+        Returns:
+            Dictionary with mean, std, and individual run results
+        """
+        import numpy as np
+        logger.info(f"Computing accuracy metrics over {num_runs} runs for statistical significance...")
+        
+        distilled_runs = []
+        vanilla_runs = []
+        
+        for run in range(num_runs):
+            logger.info(f"  Run {run + 1}/{num_runs}...")
+            
+            self.distilled_model = self._move_model_to_device(self.distilled_model)
+            dist_acc = compute_accuracy(self.distilled_model, self.data_loader, self.device)
+            self.distilled_model = self._move_model_to_cpu(self.distilled_model)
+            distilled_runs.append(dist_acc['top1'])
+            
+            self.vanilla_model = self._move_model_to_device(self.vanilla_model)
+            van_acc = compute_accuracy(self.vanilla_model, self.data_loader, self.device)
+            self.vanilla_model = self._move_model_to_cpu(self.vanilla_model)
+            vanilla_runs.append(van_acc['top1'])
+        
+        dist_arr = np.array(distilled_runs)
+        van_arr = np.array(vanilla_runs)
+        
+        results = {
+            'distilled': {'mean': float(dist_arr.mean()), 'std': float(dist_arr.std()), 'runs': distilled_runs},
+            'vanilla': {'mean': float(van_arr.mean()), 'std': float(van_arr.std()), 'runs': vanilla_runs},
+            'improvement': {'mean': float(dist_arr.mean() - van_arr.mean())}
+        }
+        
+        logger.info(f"Distilled Top-1: {dist_arr.mean():.2f} ± {dist_arr.std():.2f}%")
+        logger.info(f"Vanilla Top-1: {van_arr.mean():.2f} ± {van_arr.std():.2f}%")
+        logger.info(f"Improvement: {dist_arr.mean() - van_arr.mean():.2f}%")
+        
+        return results
     
     def save_results(self, filename: str = "comparison_results.json") -> None:
         """

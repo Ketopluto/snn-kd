@@ -405,56 +405,56 @@ class SNNStudentLarge(nn.Module):
         """
         Forward pass through the SNN.
         
+        This is a 3D CNN with LIF neurons. The video's temporal dimension (T) serves
+        as the SNN temporal processing - LIF neurons accumulate membrane potential
+        as the 3D convolutions process spatiotemporal features.
+        
         Args:
-            x: Input tensor of shape (B, C, T, H, W)
+            x: Input tensor of shape (B, C, T, H, W) where T is number of video frames
             
         Returns:
             Output logits of shape (B, num_classes)
         """
-        # Reset neuron states
+        # Reset neuron states at the start of each forward pass
         functional.reset_net(self)
         
         batch_size = x.shape[0]
-        outputs = []
         
-        # Process through timesteps (membrane potential accumulation)
-        for t in range(self.timesteps):
-            # Stem
-            out = self.stem(x)
-            
-            # Stages
-            out = self.stage1(out)
-            self.spike_maps['stage1'] = out.clone().detach()
-            
-            out = self.stage2(out)
-            self.spike_maps['stage2'] = out.clone().detach()
-            
-            out = self.stage3(out)
-            self.spike_maps['stage3'] = out.clone().detach()
-            
-            out = self.stage4(out)
-            self.spike_maps['stage4'] = out.clone().detach()
-            
-            out = self.stage5(out)
-            self.spike_maps['stage5'] = out.clone().detach()
-            
-            # Global pooling
-            out = self.avgpool(out)
-            out = out.view(batch_size, -1)
-            
-            # Store features before classifier for KD
-            self.spike_maps['features'] = out.clone().detach()
-            
-            # Classifier
-            out = self.dropout(out)
-            out = self.fc(out)
-            
-            outputs.append(out)
+        # Process entire video through 3D CNN + SNN
+        # The temporal dimension is handled by 3D convolutions
+        # LIF neurons accumulate membrane potential through the network
         
-        # Average over timesteps
-        output = torch.stack(outputs).mean(dim=0)
+        # Stem
+        out = self.stem(x)
         
-        return output
+        # Stages - LIF neurons in each stage accumulate spikes
+        out = self.stage1(out)
+        self.spike_maps['stage1'] = out.clone()
+        
+        out = self.stage2(out)
+        self.spike_maps['stage2'] = out.clone()
+        
+        out = self.stage3(out)
+        self.spike_maps['stage3'] = out.clone()
+        
+        out = self.stage4(out)
+        self.spike_maps['stage4'] = out.clone()
+        
+        out = self.stage5(out)
+        self.spike_maps['stage5'] = out.clone()
+        
+        # Global pooling over spatial and temporal dimensions
+        out = self.avgpool(out)
+        out = out.view(batch_size, -1)
+        
+        # Store features before classifier for KD
+        self.spike_maps['features'] = out.clone()
+        
+        # Classifier
+        out = self.dropout(out)
+        out = self.fc(out)
+        
+        return out
     
     def get_projected_features(self) -> torch.Tensor:
         """Get features projected to teacher dimension for KD."""
