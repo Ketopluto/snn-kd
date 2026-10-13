@@ -80,6 +80,7 @@ class FullPipeline:
                 return json.load(f)
         return {
             'vanilla_completed': False,
+            'teacher_completed': False,
             'distillation_completed': False,
             'comparison_completed': False,
             'start_time': None,
@@ -219,7 +220,7 @@ class FullPipeline:
             return True
         
         self.logger.info("\n" + "="*80)
-        self.logger.info("STEP 1/3: Training Vanilla SNN (Baseline)")
+        self.logger.info("STEP 1/4: Training Vanilla SNN (Baseline)")
         self.logger.info("="*80)
         
         cmd = [
@@ -245,14 +246,63 @@ class FullPipeline:
         
         return success
     
-    def step_2_train_distillation(self) -> bool:
-        """Step 2: Train distilled SNN."""
+    def _set_teacher_checkpoint(self, checkpoint_path: Path):
+        """Point the experiment config at the fine-tuned teacher."""
+        self.config['model']['teacher']['checkpoint'] = str(checkpoint_path)
+        with open(self.config_path, 'w') as f:
+            yaml.dump(self.config, f, default_flow_style=False)
+        self.logger.info(f"Teacher checkpoint set to {checkpoint_path}")
+
+    def step_2_train_teacher(self) -> bool:
+        """Step 2: Fine-tune the MViT teacher (its new classification head starts untrained)."""
+        existing = self.config['model']['teacher'].get('checkpoint')
+        if existing and Path(existing).exists():
+            self.logger.info(f"[SKIP] Using existing teacher checkpoint: {existing}")
+            return True
+        if self.state.get('teacher_completed'):
+            self.logger.info("[SKIP] Teacher fine-tuning already completed, skipping...")
+            self._set_teacher_checkpoint(self.checkpoints_dir / "teacher" / "best_model.pth")
+            return True
+
+        self.logger.info("\n" + "="*80)
+        self.logger.info("STEP 2/4: Fine-tuning MViT Teacher")
+        self.logger.info("="*80)
+
+        cmd = [
+            sys.executable,
+            "training/train_teacher.py",
+            "--config", self.config_path,
+            "--dataset", self.dataset
+        ]
+
+        log_file = self.logs_dir / "teacher_finetuning.log"
+        success = self.run_command(cmd, str(log_file), "Teacher Fine-tuning")
+
+        if success:
+            # Copy only the best teacher (MViT checkpoints are large)
+            src_ckpt = Path(f"checkpoints/teacher_{self.dataset}") / "best_model.pth"
+            if not src_ckpt.exists():
+                self.logger.error(f"[ERROR] Teacher checkpoint not found: {src_ckpt}")
+                return False
+            dst_dir = self.checkpoints_dir / "teacher"
+            dst_dir.mkdir(exist_ok=True)
+            shutil.copy2(src_ckpt, dst_dir / "best_model.pth")
+            self.logger.info(f"Copied teacher checkpoint to {dst_dir}")
+            self._set_teacher_checkpoint(dst_dir / "best_model.pth")
+
+            self.state['teacher_completed'] = True
+            self.save_state()
+
+        return success
+
+    def step_3_train_distillation(self) -> bool:
+        """Step 3: Train distilled SNN."""
         if self.state['distillation_completed']:
             self.logger.info("[SKIP] Distillation already completed, skipping...")
             return True
-        
+
         self.logger.info("\n" + "="*80)
-        self.logger.info("STEP 2/3: Training Distilled SNN (with Knowledge Distillation)")
+        self.logger.info("STEP 3/4: Training Distilled SNN (with Knowledge Distillation)")
         self.logger.info("="*80)
         
         cmd = [
@@ -278,14 +328,14 @@ class FullPipeline:
         
         return success
     
-    def step_3_run_comparison(self) -> bool:
-        """Step 3: Run comprehensive comparison and evaluation."""
+    def step_4_run_comparison(self) -> bool:
+        """Step 4: Run comprehensive comparison and evaluation."""
         if self.state['comparison_completed']:
             self.logger.info("[SKIP] Comparison already completed, skipping...")
             return True
-        
+
         self.logger.info("\n" + "="*80)
-        self.logger.info("STEP 3/3: Running Comprehensive Comparison & Evaluation")
+        self.logger.info("STEP 4/4: Running Comprehensive Comparison & Evaluation")
         self.logger.info("="*80)
         
         # Get checkpoint paths
@@ -415,14 +465,19 @@ class FullPipeline:
                 self.logger.error("Pipeline failed at Step 1: Vanilla Training")
                 return False
             
-            # Step 2: Distillation training
-            if not self.step_2_train_distillation():
-                self.logger.error("Pipeline failed at Step 2: Distillation Training")
+            # Step 2: Teacher fine-tuning
+            if not self.step_2_train_teacher():
+                self.logger.error("Pipeline failed at Step 2: Teacher Fine-tuning")
                 return False
-            
-            # Step 3: Comparison
-            if not self.step_3_run_comparison():
-                self.logger.error("Pipeline failed at Step 3: Comparison")
+
+            # Step 3: Distillation training
+            if not self.step_3_train_distillation():
+                self.logger.error("Pipeline failed at Step 3: Distillation Training")
+                return False
+
+            # Step 4: Comparison
+            if not self.step_4_run_comparison():
+                self.logger.error("Pipeline failed at Step 4: Comparison")
                 return False
             
             # Generate summary

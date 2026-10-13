@@ -1,5 +1,11 @@
 # UCF-101 Knowledge Distillation Configuration - RTX 4090 LARGE MODEL
-# Optimized for 80%+ accuracy with SEW-ResNet3D SNN
+# Spiking MS-ResNet3D student (~10.7M params) distilled from a fine-tuned MViT-B
+#
+# Workflow:
+#   1. python training/train_teacher.py      --config configs/ucf101_config_4090_large.yaml
+#   2. python training/train_vanilla.py      --config configs/ucf101_config_4090_large.yaml   (baseline)
+#   3. python training/train_distillation.py --config configs/ucf101_config_4090_large.yaml
+# or run everything with: python run_full_pipeline.py --config configs/ucf101_config_4090_large.yaml
 
 # Dataset
 dataset:
@@ -12,11 +18,13 @@ dataset:
   train_split: "train"
   test_split: "test"
   val_split: "val"
+  temporal_jitter: true  # Random frame within each temporal segment (training only)
 
 # Data preprocessing - Enhanced augmentation
 preprocessing:
   resize: 256
   crop_size: 224
+  random_resized_crop_scale: [0.35, 1.0]  # Multi-scale training crop (remove to use resize + random crop)
   mean: [0.45, 0.45, 0.45]
   std: [0.225, 0.225, 0.225]
   horizontal_flip_prob: 0.5
@@ -29,110 +37,126 @@ preprocessing:
   random_erasing: 0.25
   mixup_alpha: 0.2
   cutmix_alpha: 1.0
+  mix_prob: 0.5  # Fraction of batches that get Mixup/CutMix
 
-# Model Architecture - LARGE SEW-ResNet3D
+# Model Architecture - Spiking MS-ResNet3D
 model:
-  # SNN Student (NEW LARGE MODEL)
   student:
-    architecture: "snn_student_medium"  # Options: snn_student_small, snn_student_medium, snn_student_large
-    timesteps: 8  # Increased from 4
-    base_channels: 64  # 64 -> 128 -> 256 -> 512 -> 512
-    layers: [2, 2, 3, 3, 2]  # Blocks per stage
+    # snn_student_small (~2.4M), snn_student_medium (~10.7M), snn_student_large (~19M)
+    # base_channels / layers (4 stages) override the variant defaults if set
+    architecture: "snn_student_medium"
+    timesteps: 4
+    # clip: the 16 frames are split into T chunks, one per timestep (T x cheaper)
+    # direct: the whole clip is repeated at every timestep (legacy)
+    encoding: "clip"
+    neuron_type: "LIF"  # LIF or PLIF (learnable membrane time constant; worth an ablation)
     surrogate_function: "ATan"
     alpha: 2.0
-    neuron_type: "LIF"
     tau: 2.0
     v_threshold: 1.0
     v_reset: 0.0
     detach_reset: true
-    connect_function: "ADD"  # SEW connection type
     dropout: 0.3
-    backend: "cupy"
-    
-  # MViT Teacher (unchanged)
+    zero_init_residual: true
+    backend: "cupy"  # Falls back to 'torch' if CuPy/CUDA is unavailable
+
+  # MViT Teacher
   teacher:
     arch: "mvit_v1_b"
     pretrained: "KINETICS400_V1"
     freeze: true
     feature_layer: -2
     feature_dim: 768
+    # Fine-tuned teacher written by training/train_teacher.py (required for logit distillation)
+    checkpoint: "./checkpoints/teacher_ucf101/best_model.pth"
+    finetune:
+      mode: "full"  # full fine-tuning or 'linear' (train the new head only; needs far less memory)
+      num_epochs: 10
+      batch_size: 4
+      gradient_accumulation_steps: 8
+      lr: 0.00005  # Backbone
+      head_lr_mult: 10.0
+      weight_decay: 0.05
+      warmup_epochs: 1
+      label_smoothing: 0.1
 
-# Knowledge Distillation - OPTIMIZED WEIGHTS
+# Knowledge Distillation
 distillation:
-  # Rebalanced loss weights (KD signal stronger)
   loss_weights:
-    ce: 0.1      # Reduced from 0.3
-    samd: 5.0    # Increased from 1.0
-    nld: 5.0     # Increased from 1.0
-  
-  # Higher temperature for softer distributions
-  temperature: 4.0  # Increased from 2.0
-  
+    ce: 1.0
+    samd: 1.0
+    nld: 1.0
+
+  # Temperature for logit distillation
+  temperature: 4.0
+  # Softmax temperature over standardised activation maps (SAMD)
+  samd_temperature: 1.0
+
   # NLD noise parameter
   noise_lambda: 0.1
-  
-  # Multi-layer distillation
-  multi_layer_kd: true
-  kd_layers: ["stage3", "stage4", "stage5"]
 
-# Training - OPTIMIZED FOR LARGE MODEL
+  # Student stages aligned with the teacher's activation map
+  kd_layers: ["stage3", "stage4"]
+
+  # Log teacher validation accuracy before training (sanity check)
+  validate_teacher: true
+
+# Training
 training:
-  batch_size: 4  # Reduced for larger model
-  num_epochs: 200  # More epochs
+  batch_size: 8
+  num_epochs: 150
   num_workers: 8
   pin_memory: true
-  
-  # Optimizer
+
+  # Optimizer (no weight decay on norm layers, biases and neuron parameters)
   optimizer:
     type: "AdamW"
-    lr: 0.0003  # Reduced from 0.001
-    weight_decay: 0.01  # Increased regularization
+    lr: 0.0005
+    weight_decay: 0.05
     betas: [0.9, 0.999]
-  
-  # Learning rate scheduler - Cosine with warmup
+
+  # Per-iteration linear warmup, then cosine decay to eta_min
   scheduler:
-    type: "CosineAnnealingWarmRestarts"
-    T_0: 50
-    T_mult: 2
+    type: "WarmupCosine"
     eta_min: 0.000001
-  
-  # Warmup
+
   warmup:
     epochs: 5
     start_lr: 0.00001
-  
+
   # Training strategies
   mixed_precision: true
   gradient_clip_norm: 1.0
-  gradient_accumulation_steps: 8  # Effective batch = 4 * 8 = 32
-  
+  gradient_accumulation_steps: 4  # Effective batch = 8 * 4 = 32
+
   # Label smoothing
   label_smoothing: 0.1
-  
+
   # Checkpointing
   save_freq: 10
   save_best: true
   early_stopping:
-    patience: 30  # Increased from 15
-    min_delta: 0.001
+    patience: 40
+    min_delta: 0.0
 
 # Evaluation
 evaluation:
   batch_size: 16
   top_k: [1, 5]
-  
+
 # Logging
 logging:
   log_dir: "./runs"
   tensorboard: true
   log_freq: 10
-  
+
 # Reproducibility
 seed: 42
+deterministic: false  # true = bit-exact cuDNN but much slower 3D convolutions
 
 # Device
 device: "cuda"
 multi_gpu: false
 
 # Flags
-use_large_model: true  # Flag to use new large model
+use_large_model: true  # Use the Spiking MS-ResNet3D student

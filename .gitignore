@@ -10,3 +10,7 @@
 *.mp4
 *.mkv
 data/
+
+# ...but keep the data-loading Python package (dataset folders inside it stay ignored)
+!src/Multiscale/data/
+src/Multiscale/data/*/

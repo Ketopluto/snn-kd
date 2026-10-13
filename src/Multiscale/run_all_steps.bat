@@ -24,7 +24,7 @@ REM STEP 1: Train Vanilla SNN
 REM ============================================================
 echo.
 echo ============================================================
-echo STEP 1/3: Training Vanilla SNN (Baseline)
+echo STEP 1/4: Training Vanilla SNN (Baseline)
 echo Started: %date% %time%
 echo ============================================================
 echo.
@@ -47,16 +47,40 @@ REM Copy vanilla checkpoints
 xcopy /E /I /Y checkpoints\vanilla_ucf101 %output_dir%\checkpoints\vanilla >nul 2>&1
 
 REM ============================================================
-REM STEP 2: Train Distilled SNN
+REM STEP 2: Fine-tune MViT Teacher (its UCF-101 head starts untrained)
 REM ============================================================
 echo.
 echo ============================================================
-echo STEP 2/3: Training Distilled SNN (Knowledge Distillation)
+echo STEP 2/4: Fine-tuning MViT Teacher
 echo Started: %date% %time%
 echo ============================================================
 echo.
 
-python training/train_distillation.py --config configs/ucf101_config.yaml --dataset ucf101 2>&1 | tee %output_dir%\logs\distillation_training.log
+python training/train_teacher.py --config configs/ucf101_config.yaml --dataset ucf101 2>&1 | tee %output_dir%\logs\teacher_finetuning.log
+
+if %ERRORLEVEL% NEQ 0 (
+    echo.
+    echo [FAILED] Teacher fine-tuning failed at %date% %time%
+    echo [FAILED] Teacher fine-tuning failed at %date% %time% >> %output_dir%\logs\pipeline.log
+    echo Check logs: %output_dir%\logs\teacher_finetuning.log
+    exit /b 1
+)
+
+echo.
+echo [SUCCESS] Teacher fine-tuning completed at %date% %time%
+echo [SUCCESS] Teacher fine-tuning completed at %date% %time% >> %output_dir%\logs\pipeline.log
+
+REM ============================================================
+REM STEP 3: Train Distilled SNN
+REM ============================================================
+echo.
+echo ============================================================
+echo STEP 3/4: Training Distilled SNN (Knowledge Distillation)
+echo Started: %date% %time%
+echo ============================================================
+echo.
+
+python training/train_distillation.py --config configs/ucf101_config.yaml --dataset ucf101 --teacher-checkpoint checkpoints\teacher_ucf101\best_model.pth 2>&1 | tee %output_dir%\logs\distillation_training.log
 
 if %ERRORLEVEL% NEQ 0 (
     echo.
@@ -74,11 +98,11 @@ REM Copy distilled checkpoints
 xcopy /E /I /Y checkpoints\distilled_ucf101 %output_dir%\checkpoints\distilled >nul 2>&1
 
 REM ============================================================
-REM STEP 3: Run Comparison
+REM STEP 4: Run Comparison
 REM ============================================================
 echo.
 echo ============================================================
-echo STEP 3/3: Running Model Comparison
+echo STEP 4/4: Running Model Comparison
 echo Started: %date% %time%
 echo ============================================================
 echo.

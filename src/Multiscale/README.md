@@ -24,25 +24,36 @@ A production-ready PyTorch implementation of knowledge distillation from MViT (M
 ## 🏗️ Architecture
 
 ### Teacher Model
-- **MViT-B**: Pretrained on Kinetics-400
+- **MViT-B**: Pretrained on Kinetics-400, then fine-tuned on the target dataset
+  (`training/train_teacher.py`). Its new 101-class head is random until fine-tuned,
+  so distillation refuses to run logit KD without a fine-tuned checkpoint.
 - **Parameters**: ~36M
 - **Role**: Provides soft targets and intermediate features
 
-### Student Model (SNN)
-- **Backbone**: 3D CNN with LIF neurons
-- **Layers**: 3 Conv blocks with residual connections
-- **Timesteps**: T=4 for temporal encoding
-- **Parameters**: ~1-2M (lightweight)
-- **Surrogate Gradient**: ATan (α=2.0)
+### Student Model (Spiking MS-ResNet3D, `use_large_model: true`)
+- **Residual design**: membrane-shortcut blocks, `x + BN(Conv(LIF(BN(Conv(LIF(x))))))`.
+  The shortcut carries real-valued membrane input, so blocks can pass the identity
+  (a LIF placed after the add blocks it), while every conv still receives binary spikes.
+- **Multi-step execution**: (T, B, C, F, H, W) tensors; BatchNorm statistics are shared
+  across timesteps and LIF neurons can use the fused CuPy kernel.
+- **Clip encoding**: the 16-frame clip is split into T=4 chunks, one per timestep, so the
+  SNN's dynamics integrate the video over time (the old design repeated the full clip at
+  every timestep: T× the compute for the same input).
+- **Layout**: stem + 4 stages (C, 2C, 4C, 8C), zero-initialised residual branches,
+  (1,3,3) kernels wherever a timestep holds a single frame.
+- **Variants** (16 frames, T=4): small ~2.4M, medium ~10.7M, large ~19M parameters
+- **Neurons**: LIF or PLIF (learnable τ), ATan surrogate gradient (α=2.0)
 
 ### Distillation Losses
 ```
-Total Loss = 0.3×CE + 1.0×SAMD + 1.0×NLD
+Total Loss = 1.0×CE + 1.0×SAMD + 1.0×NLD
 
-CE: Cross-entropy with ground truth
-SAMD: KL divergence between teacher CAM and student SAM
+CE: Cross-entropy with ground truth (label smoothing, Mixup/CutMix targets)
+SAMD: KL divergence between standardised teacher and student activation maps
+      (channel mean of squared features) on a shared space-time grid,
+      for student stages 3 and 4 vs. the teacher's (8, 7, 7) token grid
 NLD: KL divergence between teacher and noise-smoothed student logits
-Temperature τ = 2.0
+Temperature τ = 4.0
 ```
 
 ## 📦 Installation
@@ -121,7 +132,23 @@ python training/train_vanilla.py \
 - TensorBoard logs in `runs/`
 - Best model at `checkpoints/vanilla_ucf101/best_model.pth`
 
-### 2. Knowledge Distillation
+### 2. Fine-tune the Teacher
+
+The Kinetics-400 MViT needs a trained UCF-101 head before its logits mean anything:
+
+```bash
+python training/train_teacher.py \
+    --config configs/ucf101_config.yaml \
+    --dataset ucf101
+```
+
+**Expected Output:**
+- Teacher checkpoint at `checkpoints/teacher_ucf101/best_model.pth`
+  (the path configs read from `model.teacher.checkpoint`)
+- Settings under `model.teacher.finetune`: `mode: full` fine-tunes everything,
+  `mode: linear` trains only the head (fits small GPUs)
+
+### 3. Knowledge Distillation
 
 Train SNN with MViT teacher:
 
@@ -132,6 +159,7 @@ python training/train_distillation.py \
 ```
 
 **Expected Output:**
+- Teacher validation accuracy logged before training (sanity check)
 - Checkpoints saved to `checkpoints/distilled_ucf101/`
 - Improved accuracy over vanilla SNN
 
@@ -161,8 +189,8 @@ tensorboard --logdir runs/
 
 ```python
 import torch
-from models import SNNStudent
-from data import get_ucf101_loaders, get_ucf101_transforms
+from models import build_student
+from data import build_dataloaders
 from evaluation import SNNComparator
 import yaml
 
@@ -171,13 +199,13 @@ with open('configs/ucf101_config.yaml', 'r') as f:
     config = yaml.safe_load(f)
 
 # Load data
-_, val_loader = get_ucf101_loaders(...)
+_, val_loader = build_dataloaders(config, 'ucf101')
 
-# Load models
-distilled_model = SNNStudent(num_classes=101, ...)
+# Load models (architecture comes from the config)
+distilled_model = build_student(config)
 distilled_model.load_state_dict(torch.load('checkpoints/distilled_ucf101/best_model.pth')['model_state_dict'])
 
-vanilla_model = SNNStudent(num_classes=101, ...)
+vanilla_model = build_student(config)
 vanilla_model.load_state_dict(torch.load('checkpoints/vanilla_ucf101/best_model.pth')['model_state_dict'])
 
 # Compare
@@ -298,26 +326,38 @@ for result in results:
 
 model:
   student:
+    architecture: snn_student_medium  # with use_large_model: true
     timesteps: 4  # SNN temporal steps
+    encoding: clip  # frames split across timesteps ('direct' repeats the clip)
+    neuron_type: LIF  # LIF or PLIF (learnable tau)
     tau: 2.0  # LIF time constant
     v_threshold: 1.0  # Spike threshold
+  teacher:
+    checkpoint: ./checkpoints/teacher_ucf101/best_model.pth  # from train_teacher.py
 
 distillation:
-  temperature: 2.0  # Softening parameter
+  temperature: 4.0  # Softening parameter
   loss_weights:
-    ce: 0.3  # Cross-entropy
+    ce: 1.0  # Cross-entropy
     samd: 1.0  # Feature distillation
     nld: 1.0  # Logit distillation
+  kd_layers: [stage3, stage4]
 
 training:
   batch_size: 8
-  num_epochs: 100
+  num_epochs: 150
   optimizer:
-    lr: 0.001
-    weight_decay: 0.0001
+    lr: 0.0005
+    weight_decay: 0.05  # not applied to norm/bias/neuron parameters
+  warmup:
+    epochs: 5  # per-iteration warmup, then cosine decay
+  label_smoothing: 0.1
   mixed_precision: true
   gradient_clip_norm: 1.0
 ```
+
+See `configs/ucf101_config_4090_large.yaml` for the full set of options
+(multi-scale crops, temporal jitter, Mixup/CutMix, random erasing).
 
 ## 🐛 Troubleshooting
 

@@ -2,7 +2,7 @@
 # Optimized for maximum GPU utilization
 
 # ============================================================
-# CRITICAL: Enable large SEW-ResNet3D architecture (~8M params)
+# Spiking MS-ResNet3D student (~10.7M params at T=4, 16 frames)
 # This replaces the tiny 370K model that was causing poor results
 # ============================================================
 use_large_model: true
@@ -18,6 +18,7 @@ dataset:
   train_split: "train"  # Uses train.csv
   test_split: "test"    # Uses test.csv
   val_split: "val"      # Uses val.csv
+  temporal_jitter: true  # Random frame within each temporal segment (training only)
 
 # Data preprocessing
 preprocessing:
@@ -34,40 +35,52 @@ preprocessing:
 
 # Model Architecture
 model:
-  # SNN Student - SEW-ResNet3D
+  # SNN Student - Spiking MS-ResNet3D
   student:
-    architecture: snn_student_medium  # ~8M params (options: small/medium/large)
-    timesteps: 8  # More temporal steps for better SNN expressiveness
+    architecture: snn_student_medium  # ~10.7M params (options: small/medium/large)
+    timesteps: 4  # The 16 frames are split into 4 chunks of 4, one per timestep
+    encoding: "clip"  # 'direct' repeats the whole clip every timestep (T x compute)
     surrogate_function: "ATan"
     alpha: 2.0  # ATan surrogate gradient parameter
-    neuron_type: "LIF"
+    neuron_type: "LIF"  # LIF or PLIF (learnable time constant)
     tau: 2.0  # LIF time constant
     v_threshold: 1.0
     v_reset: 0.0
     detach_reset: true
     dropout: 0.3  # Regularization for large model
-    backend: "cupy"  # Use cupy for faster computation
-    
+    backend: "cupy"  # Fused LIF kernel; falls back to 'torch' without CuPy
+
   # MViT Teacher
   teacher:
     arch: "mvit_v1_b"
     pretrained: "KINETICS400_V1"
     freeze: true
-    feature_layer: -2  # Extract from final transformer block
+    feature_layer: -2  # Block with a (8, 7, 7) token grid
+    # Written by training/train_teacher.py; the new 101-class head is untrained before that
+    checkpoint: "./checkpoints/teacher_ucf101/best_model.pth"
+    finetune:
+      mode: "full"  # or 'linear' to train only the head
+      num_epochs: 10
+      batch_size: 4
+      gradient_accumulation_steps: 8
+      lr: 0.00005
 
-# Knowledge Distillation - TUNED FOR MAXIMUM EFFECTIVENESS
+# Knowledge Distillation
 distillation:
-  # Loss weights - Let distillation dominate over CE
+  # Loss weights
   loss_weights:
-    ce: 0.1    # Cross-entropy (reduced - let KD losses dominate)
-    samd: 5.0  # Saliency-scaled Activation Map Distillation (increased)
-    nld: 5.0   # Noise-smoothed Logits Distillation (increased)
-  
+    ce: 1.0    # Cross-entropy
+    samd: 1.0  # Saliency-scaled Activation Map Distillation
+    nld: 1.0   # Noise-smoothed Logits Distillation
+
   # Temperature scaling - Higher for smoother teacher distributions
   temperature: 4.0
-  
+
   # NLD noise parameter - Slightly reduced for cleaner signal
   noise_lambda: 0.05
+
+  # Student stages aligned with the teacher's activation map
+  kd_layers: ["stage3", "stage4"]
 
 # Training - OPTIMIZED FOR RTX 4090 (24GB VRAM)
 # NOTE: MViT teacher is ~36M params + large activations, need conservative batch size
@@ -76,45 +89,50 @@ training:
   num_epochs: 100
   num_workers: 8  # More workers for faster data loading
   pin_memory: true
-  
-  # Optimizer - Lower LR for larger model
+
+  # Optimizer
   optimizer:
     type: "AdamW"
-    lr: 0.0003  # Lower LR for ~8M param model (was 0.001)
-    weight_decay: 0.01  # Slightly higher regularization
+    lr: 0.0005
+    weight_decay: 0.05
     betas: [0.9, 0.999]
-  
-  # Learning rate scheduler
+
+  # Learning rate scheduler (per-iteration warmup + cosine)
   scheduler:
-    type: "CosineAnnealingLR"
-    T_max: 100
+    type: "WarmupCosine"
     eta_min: 0.00001
-  
+
+  warmup:
+    epochs: 3
+    start_lr: 0.00001
+
   # Training strategies
   mixed_precision: true
   gradient_clip_norm: 1.0
   gradient_accumulation_steps: 4  # Effective batch size = 8 * 4 = 32
-  
+  label_smoothing: 0.1
+
   # Checkpointing
   save_freq: 5  # Save every N epochs
   save_best: true
   early_stopping:
-    patience: 15
-    min_delta: 0.001
+    patience: 25
+    min_delta: 0.0
 
 # Evaluation
 evaluation:
-  batch_size: 64  # Larger eval batch size
+  batch_size: 32
   top_k: [1, 5]
-  
+
 # Logging
 logging:
   log_dir: "./runs"
   tensorboard: true
   log_freq: 10  # Log every N batches
-  
+
 # Reproducibility
 seed: 42
+deterministic: false
 
 # Device
 device: "cuda"  # cuda or cpu

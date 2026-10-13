@@ -5,178 +5,97 @@ SAMD (Saliency-scaled Activation Map Distillation) Loss.
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Tuple, Optional
+from typing import Dict, Sequence, Tuple, Union
 
 
 class SAMDLoss(nn.Module):
     """
     Saliency-scaled Activation Map Distillation Loss.
-    
-    This loss aligns the spatial attention between teacher's Class Activation Maps (CAM)
-    and student's Spike Activation Maps (SAM) using KL divergence.
+
+    Aligns where the teacher and the student concentrate activation energy in
+    space and time. For a feature volume (B, C, T, H, W) the activation map is
+    the channel mean of squared activations (attention transfer). Teacher and
+    student maps are pooled to a common (T, H, W) grid and standardised per
+    sample, so their very different scales do not matter, then turned into
+    distributions with a softmax and compared with KL(teacher || student).
+
+    Student features must keep their autograd graph; this loss is what trains
+    the student backbone towards the teacher's saliency.
     """
-    
-    def __init__(self, temperature: float = 2.0, spatial_size: Tuple[int, int] = (7, 7)):
+
+    def __init__(self, temperature: float = 1.0):
         """
         Initialize SAMD Loss.
-        
+
         Args:
-            temperature: Temperature for softening distributions
-            spatial_size: Target spatial size for alignment (H, W)
+            temperature: Softmax temperature over the standardised maps
         """
         super().__init__()
         self.temperature = temperature
-        self.spatial_size = spatial_size
-        self.kl_div = nn.KLDivLoss(reduction='batchmean')
-    
-    def generate_cam(self, features: torch.Tensor) -> torch.Tensor:
+
+    @staticmethod
+    def activation_map(features: torch.Tensor) -> torch.Tensor:
         """
-        Generate Class Activation Map from features.
-        
+        Compute an activation map from a feature volume.
+
         Args:
-            features: Feature tensor or tuple of tensors from teacher
-            
+            features: (B, C, T, H, W) features
+
         Returns:
-            CAM of shape (B, H, W)
+            Activation map of shape (B, T, H, W)
         """
-        # Handle tuple of features (e.g., from MViT hook)
-        if isinstance(features, tuple):
-            features = features[0]  # Take first element
-        
-        # Handle different feature shapes
-        if len(features.shape) == 5:  # (B, C, D, H, W)
-            # Average over depth and channels for video features
-            cam = features.mean(dim=[1, 2])  # -> (B, H, W)
-        elif len(features.shape) == 4:  # (B, C, H, W)
-            # Average over channels
-            cam = features.mean(dim=1)  # -> (B, H, W)
-        elif len(features.shape) == 3:  # (B, N, C) - transformer features
-            # For transformers, we can't assume spatial layout
-            # Instead, average across channels and use adaptive pooling
-            B, N, C = features.shape
-            
-            # Average across channel dimension
-            cam = features.mean(dim=2)  # (B, N)
-            
-            # Reshape to approximate square for pooling
-            # We'll just use a reasonable grid size that fits
-            import math
-            approx_h = int(math.sqrt(N))
-            approx_w = (N + approx_h - 1) // approx_h  # Ceiling division
-            
-            # Pad if necessary
-            total_needed = approx_h * approx_w
-            if total_needed > N:
-                # Pad with zeros
-                padding = total_needed - N
-                cam = F.pad(cam, (0, padding), value=0)  # (B, total_needed)
-            
-            # Reshape to grid
-            cam = cam.view(B, approx_h, approx_w)
-        else:
-            raise ValueError(f"Unsupported feature shape: {features.shape}")
-        
-        # Upsample to target size
-        cam = F.interpolate(
-            cam.unsqueeze(1),
-            size=self.spatial_size,
-            mode='bilinear',
-            align_corners=False
-        ).squeeze(1)
-        
-        return cam
-    
-    def generate_sam(self, spike_maps: torch.Tensor) -> torch.Tensor:
+        if features.dim() != 5:
+            raise ValueError(f"Expected (B, C, T, H, W) features, got shape {tuple(features.shape)}")
+        return features.float().pow(2).mean(dim=1)
+
+    def map_logits(self, activation_map: torch.Tensor, size: Tuple[int, int, int]) -> torch.Tensor:
         """
-        Generate Spike Activation Map from student spike outputs.
-        
+        Pool an activation map to `size` and standardise it into softmax logits.
+
         Args:
-            spike_maps: Student spike tensor
-            
+            activation_map: (B, T, H, W) map
+            size: Target (T, H, W) grid
+
         Returns:
-            SAM of shape (B, H, W)
+            Logits of shape (B, T*H*W)
         """
-        # Handle different spike map shapes
-        if len(spike_maps.shape) == 5:  # (B, C, D, H, W)
-            # Sum spikes across channels and depth
-            sam = spike_maps.sum(dim=[1, 2])  # (B, H, W)
-        elif len(spike_maps.shape) == 4:  # (B, C, H, W)
-            # Sum spikes across channels
-            sam = spike_maps.sum(dim=1)  # (B, H, W)
-        elif len(spike_maps.shape) == 3:  # (B, H, W)
-            sam = spike_maps
-        else:
-            # For other shapes, take appropriate mean
-            sam = spike_maps.mean(dim=1) if spike_maps.dim() > 2 else spike_maps
-        
-        # Ensure 3D (B, H, W)
-        if sam.dim() == 2:
-            sam = sam.unsqueeze(0)
-        
-        # Upsample to target size
-        sam = F.interpolate(
-            sam.unsqueeze(1),
-            size=self.spatial_size,
-            mode='bilinear',
-            align_corners=False
-        ).squeeze(1)
-        
-        return sam
-    
-    def normalize_map(self, activation_map: torch.Tensor) -> torch.Tensor:
-        """
-        Normalize activation map to probability distribution.
-        
-        Args:
-            activation_map: Activation map tensor (B, H, W)
-            
-        Returns:
-            Normalized map (B, H*W)
-        """
-        batch_size = activation_map.shape[0]
-        
-        # Flatten spatial dimensions
-        flat_map = activation_map.view(batch_size, -1)
-        
-        # Apply temperature
-        flat_map = flat_map / self.temperature
-        
-        # Softmax normalization
-        normalized = F.softmax(flat_map, dim=1)
-        
-        return normalized
-    
+        pooled = F.adaptive_avg_pool3d(activation_map.unsqueeze(1), size).flatten(1)
+        pooled = (pooled - pooled.mean(dim=1, keepdim=True)) / (pooled.std(dim=1, keepdim=True) + 1e-6)
+        return pooled / self.temperature
+
     def forward(
         self,
         teacher_features: torch.Tensor,
-        student_spikes: torch.Tensor
+        student_features: Union[torch.Tensor, Sequence[torch.Tensor], Dict[str, torch.Tensor]]
     ) -> torch.Tensor:
         """
         Compute SAMD loss.
-        
+
         Args:
-            teacher_features: Teacher intermediate features (can be tuple)
-            student_spikes: Student spike activation maps
-            
+            teacher_features: Teacher features (B, C, T, H, W)
+            student_features: One or more student feature volumes (B, C', T', H', W'),
+                as a tensor, sequence, or dict (losses are averaged over them)
+
         Returns:
             SAMD loss value
         """
-        # Generate CAM and SAM
-        cam = self.generate_cam(teacher_features)
-        sam = self.generate_sam(student_spikes)
-        
-        # Normalize to distributions
-        cam_dist = self.normalize_map(cam)
-        sam_dist = self.normalize_map(sam)
-        
-        # Compute KL divergence
-        # KL(Teacher || Student) - teacher is target
-        loss = self.kl_div(
-            F.log_softmax(sam_dist / self.temperature, dim=1),
-            F.softmax(cam_dist / self.temperature, dim=1)
-        )
-        
-        # Scale by temperature squared (standard KD practice)
-        loss = loss * (self.temperature ** 2)
-        
-        return loss
+        if isinstance(student_features, torch.Tensor):
+            student_features = [student_features]
+        elif isinstance(student_features, dict):
+            student_features = list(student_features.values())
+
+        teacher_map = self.activation_map(teacher_features.detach())
+
+        losses = []
+        for features in student_features:
+            student_map = self.activation_map(features)
+            size = tuple(min(t, s) for t, s in zip(teacher_map.shape[1:], student_map.shape[1:]))
+
+            teacher_log_p = F.log_softmax(self.map_logits(teacher_map, size), dim=1)
+            student_log_p = F.log_softmax(self.map_logits(student_map, size), dim=1)
+
+            # KL(Teacher || Student) - teacher is target
+            loss = F.kl_div(student_log_p, teacher_log_p, reduction='batchmean', log_target=True)
+            losses.append(loss * (self.temperature ** 2))
+
+        return torch.stack(losses).mean()

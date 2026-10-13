@@ -84,24 +84,32 @@ def compute_spike_rate(
     model.eval()
     total_spikes = []
     total_neurons = []
-    
+
+    # Models with record_spikes() only keep spikes while recording is enabled
+    recordable = hasattr(model, 'record_spikes')
+    if recordable:
+        model.record_spikes(True)
+
     with torch.no_grad():
         for batch_idx, (videos, _) in enumerate(data_loader):
             if batch_idx >= num_batches:
                 break
-            
+
             videos = videos.to(device)
             if videos.dim() == 5 and videos.shape[1] != 3:
                 videos = videos.permute(0, 2, 1, 3, 4)
-            
+
             _ = model(videos)
-            
+
             # Get spike maps
             if hasattr(model, 'get_spike_maps'):
                 spike_maps = model.get_spike_maps()
                 for layer_name, spikes in spike_maps.items():
                     total_spikes.append(spikes.sum().item())
                     total_neurons.append(spikes.numel())
+
+    if recordable:
+        model.record_spikes(False)
     
     avg_spike_rate = (sum(total_spikes) / sum(total_neurons)) * 100.0 if total_neurons else 0.0
     

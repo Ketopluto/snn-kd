@@ -45,6 +45,14 @@ model:
     pretrained: "KINETICS400_V1"
     freeze: true
     feature_layer: -2  # Extract from final transformer block
+    # Written by training/train_teacher.py; the new 101-class head is untrained before that
+    checkpoint: "./checkpoints/teacher_ucf101/best_model.pth"
+    finetune:
+      mode: "linear"  # Train only the head (full fine-tuning does not fit in 4GB)
+      num_epochs: 5
+      batch_size: 4
+      gradient_accumulation_steps: 2
+      lr: 0.0001  # Head trains at lr * head_lr_mult (10x)
 
 # Knowledge Distillation
 distillation:
@@ -74,16 +82,20 @@ training:
     weight_decay: 0.0001
     betas: [0.9, 0.999]
   
-  # Learning rate scheduler
+  # Learning rate scheduler (per-iteration warmup + cosine)
   scheduler:
-    type: "CosineAnnealingLR"
-    T_max: 100
+    type: "WarmupCosine"
     eta_min: 0.00001
-  
+
+  warmup:
+    epochs: 1
+    start_lr: 0.00001
+
   # Training strategies
   mixed_precision: true
   gradient_clip_norm: 1.0
   gradient_accumulation_steps: 4  # Accumulate 4 steps = effective batch size of 8
+  label_smoothing: 0.1
   
   # Checkpointing
   save_freq: 5  # Save every N epochs

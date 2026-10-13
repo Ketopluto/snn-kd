@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Optional
 import logging
 
-from models import SNNStudent
+from models import build_student
 from utils import setup_logger
 
 logger = logging.getLogger("KD_SNN")
@@ -59,15 +59,7 @@ class VideoClassifier:
     
     def _load_model(self, checkpoint_path: str) -> nn.Module:
         """Load model from checkpoint."""
-        model = SNNStudent(
-            num_classes=self.config['dataset']['num_classes'],
-            timesteps=self.config['model']['student']['timesteps'],
-            tau=self.config['model']['student']['tau'],
-            v_threshold=self.config['model']['student']['v_threshold'],
-            v_reset=self.config['model']['student']['v_reset'],
-            surrogate_function=self.config['model']['student']['surrogate_function'],
-            alpha=self.config['model']['student']['alpha']
-        )
+        model = build_student(self.config)
         
         # Load weights
         checkpoint = torch.load(checkpoint_path, map_location=self.device)
@@ -117,13 +109,10 @@ class VideoClassifier:
         # Read video
         video, audio, info = read_video(video_path, pts_unit='sec')
         
-        # Sample frames uniformly
+        # Sample the centre frame of num_frames equal segments (same as validation)
         total_frames = video.shape[0]
-        if total_frames < num_frames:
-            # Repeat frames if video is too short
-            indices = torch.linspace(0, total_frames - 1, num_frames).long()
-        else:
-            indices = torch.linspace(0, total_frames - 1, num_frames).long()
+        indices = ((torch.arange(num_frames) + 0.5) * total_frames / num_frames).long()
+        indices = indices.clamp(max=total_frames - 1)
         
         video = video[indices]  # (T, H, W, C)
         
@@ -156,7 +145,7 @@ class VideoClassifier:
         import time
         
         # Preprocess
-        video = self.preprocess_video(video_path)
+        video = self.preprocess_video(video_path, num_frames=self.config['dataset']['frames_per_clip'])
         video = video.to(self.device)
         
         # Inference
